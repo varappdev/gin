@@ -41,7 +41,7 @@ jobs:
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPRESS: 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -89,7 +89,7 @@ jobs:
         run: ./scripts/apply.sh --no-commit --all wine
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: ccache-${{ steps.ver.outputs.upstream }}-${{ github.sha }}
@@ -144,7 +144,10 @@ jobs:
           sha256sum "${{ steps.ver.outputs.name }}.tar.xz" > "${{ steps.ver.outputs.name }}.tar.xz.sha256"
           ls -lh "${{ steps.ver.outputs.name }}".tar.xz*
 
-      - uses: actions/upload-artifact@v4
+      # act's local artifact server can't talk to upload-artifact v6+ yet
+      # (nektos/act#6021, #6022, #6114); everything up to here still runs under act.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !env.ACT }}
         with:
           name: ${{ steps.ver.outputs.name }}
           path: |
@@ -159,7 +162,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
