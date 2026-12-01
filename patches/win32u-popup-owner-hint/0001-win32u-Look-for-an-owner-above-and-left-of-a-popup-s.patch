@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Tue, 1 Dec 2026 17:27:14 +0000
+Subject: [PATCH] win32u: Look for an owner above and left of a popup's corner
+ too.
+
+Unowned popups get the window under the point just above and left of
+their top left corner as an owner hint, which the Wayland driver uses to
+make them subsurfaces of that window. A menu opened from the leftmost
+item of a menu bar starts at the left edge of its window, so that point
+is outside it and the menu becomes a toplevel instead, which the
+compositor places on its own.
+---
+ dlls/win32u/window.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index bc06f9b..b176fe0 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2521,8 +2521,12 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+         }
+ 
+         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
+-        /* fallback to any window that is right below our top left corner */
++        /* fallback to any window that is right below our top left corner, or right above or left
++         * of it, for popups aligned with the edge of the window they open from, such as a menu
++         * opened from the leftmost item of a menu bar */
+         if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top - 1);
++        if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left, new_rects->window.top - 1);
++        if (!owner_hint) owner_hint = NtUserWindowFromPoint(new_rects->window.left - 1, new_rects->window.top);
+         if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
+ 
+         user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,

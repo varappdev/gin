@@ -1,0 +1,2 @@
+Title: Find the window an unowned popup opens from when it is aligned with that window's edge
+Fixes: Roblox Studio: the File menu opens in the middle of the screen instead of under the menu bar
