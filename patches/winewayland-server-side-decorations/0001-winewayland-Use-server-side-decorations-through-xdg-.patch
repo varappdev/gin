@@ -1,0 +1,518 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Tue, 1 Dec 2026 16:51:36 +0000
+Subject: [PATCH] winewayland: Use server side decorations through
+ xdg-decoration.
+
+When the compositor supports zxdg_decoration_manager_v1, ask it to draw the
+decorations of toplevel windows with a caption, and report the matching
+frame styles from GetWindowStyleMasks so that win32u excludes the window
+frame from the visible rect. Fall back to the win32u frame if the
+compositor insists on client side decorations.
+---
+ dlls/winewayland.drv/Makefile.in              |   1 +
+ dlls/winewayland.drv/wayland.c                |   5 +
+ dlls/winewayland.drv/wayland_surface.c        |  96 ++++++++++
+ dlls/winewayland.drv/waylanddrv.h             |  11 ++
+ dlls/winewayland.drv/waylanddrv_main.c        |   1 +
+ dlls/winewayland.drv/window.c                 |  54 +++++-
+ .../xdg-decoration-unstable-v1.xml            | 176 ++++++++++++++++++
+ 7 files changed, 342 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/winewayland.drv/xdg-decoration-unstable-v1.xml
+
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index 411d045..afe7902 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -31,6 +31,7 @@ SOURCES = \
+ 	window.c \
+ 	window_surface.c \
+ 	wlr-data-control-unstable-v1.xml \
++	xdg-decoration-unstable-v1.xml \
+ 	xdg-output-unstable-v1.xml \
+ 	xdg-shell.xml \
+ 	xdg-toplevel-icon-v1.xml
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 118ee2d..2e931d1 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -205,6 +205,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         process_wayland.wp_pointer_warp_v1 =
+             wl_registry_bind(registry, id, &wp_pointer_warp_v1_interface, 1);
+     }
++    else if (strcmp(interface, "zxdg_decoration_manager_v1") == 0)
++    {
++        process_wayland.zxdg_decoration_manager_v1 =
++            wl_registry_bind(registry, id, &zxdg_decoration_manager_v1_interface, 1);
++    }
+     else if (strcmp(interface, "wp_alpha_modifier_v1") == 0)
+     {
+         process_wayland.wp_alpha_modifier_v1 =
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 9b6bcb5..3f9ecb0 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -226,6 +226,78 @@ static const struct xdg_toplevel_listener xdg_toplevel_listener =
+     xdg_toplevel_handle_close
+ };
+ 
++static void zxdg_toplevel_decoration_v1_handle_configure(void *private,
++                                                        struct zxdg_toplevel_decoration_v1 *decoration,
++                                                        uint32_t mode)
++{
++    BOOL client_side = mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
++    struct wayland_surface *surface;
++    struct wayland_win_data *data;
++    HWND hwnd = private;
++
++    TRACE("hwnd=%p mode=%u\n", hwnd, mode);
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++
++    /* Only the mode we asked for matters: when we asked for client side
++     * decorations, the window frame is drawn by win32u either way. */
++    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface) &&
++        surface->zxdg_toplevel_decoration_v1 == decoration &&
++        surface->decoration_mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE &&
++        data->client_side_decorations != client_side)
++    {
++        /* The window frame is updated when the following xdg_surface
++         * configure is handled. */
++        data->client_side_decorations = client_side;
++        data->decoration_changed = TRUE;
++    }
++
++    wayland_win_data_release(data);
++}
++
++static const struct zxdg_toplevel_decoration_v1_listener zxdg_toplevel_decoration_v1_listener =
++{
++    zxdg_toplevel_decoration_v1_handle_configure
++};
++
++/**********************************************************************
++ *          wayland_surface_wants_server_decorations
++ *
++ * Whether the compositor should draw the decorations of a toplevel window
++ * with the given styles, in place of the win32u window frame.
++ */
++BOOL wayland_surface_wants_server_decorations(UINT style, UINT ex_style)
++{
++    if (!process_wayland.zxdg_decoration_manager_v1) return FALSE;
++    /* Layered windows draw their own frame contents. */
++    if (ex_style & WS_EX_LAYERED) return FALSE;
++    return (style & WS_CAPTION) == WS_CAPTION;
++}
++
++/**********************************************************************
++ *          wayland_surface_update_decoration
++ *
++ * Asks the compositor for server or client side decorations, depending on
++ * the styles of the window.
++ */
++void wayland_surface_update_decoration(struct wayland_surface *surface)
++{
++    UINT style = NtUserGetWindowLongW(surface->hwnd, GWL_STYLE);
++    UINT ex_style = NtUserGetWindowLongW(surface->hwnd, GWL_EXSTYLE);
++    enum zxdg_toplevel_decoration_v1_mode mode;
++
++    if (!surface->zxdg_toplevel_decoration_v1) return;
++
++    mode = wayland_surface_wants_server_decorations(style, ex_style) ?
++           ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
++           ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
++    if (mode == surface->decoration_mode) return;
++
++    TRACE("hwnd=%p mode=%u\n", surface->hwnd, mode);
++    zxdg_toplevel_decoration_v1_set_mode(surface->zxdg_toplevel_decoration_v1, mode);
++    surface->decoration_mode = mode;
++}
++
+ void wp_fractional_scale_handle_scale(void* user_data,
+                                       struct wp_fractional_scale_v1 *fractional_scale_v1,
+                                       uint32_t scale_fixed)
+@@ -435,6 +507,22 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+     if (!surface->xdg_toplevel) goto err;
+     xdg_toplevel_add_listener(surface->xdg_toplevel, &xdg_toplevel_listener, surface->hwnd);
+ 
++    /* The decoration object must exist before the first commit of the surface. */
++    if (process_wayland.zxdg_decoration_manager_v1)
++    {
++        surface->zxdg_toplevel_decoration_v1 =
++            zxdg_decoration_manager_v1_get_toplevel_decoration(
++                process_wayland.zxdg_decoration_manager_v1, surface->xdg_toplevel);
++        if (surface->zxdg_toplevel_decoration_v1)
++        {
++            zxdg_toplevel_decoration_v1_add_listener(surface->zxdg_toplevel_decoration_v1,
++                                                     &zxdg_toplevel_decoration_v1_listener,
++                                                     surface->hwnd);
++            surface->decoration_mode = 0;
++            wayland_surface_update_decoration(surface);
++        }
++    }
++
+     if (process_name)
+         xdg_toplevel_set_app_id(surface->xdg_toplevel, process_name);
+ 
+@@ -533,6 +621,14 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+             surface->xdg_toplevel_icon = NULL;
+         }
+ 
++        /* The decoration object must be destroyed before its xdg_toplevel. */
++        if (surface->zxdg_toplevel_decoration_v1)
++        {
++            zxdg_toplevel_decoration_v1_destroy(surface->zxdg_toplevel_decoration_v1);
++            surface->zxdg_toplevel_decoration_v1 = NULL;
++        }
++        surface->decoration_mode = 0;
++
+         if (surface->xdg_toplevel)
+         {
+             xdg_toplevel_destroy(surface->xdg_toplevel);
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1cb525b..4a78937 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -42,6 +42,7 @@
+ #include "alpha-modifier-v1-client-protocol.h"
+ #include "fractional-scale-v1-client-protocol.h"
+ #include "color-management-v1-client-protocol.h"
++#include "xdg-decoration-unstable-v1-client-protocol.h"
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -187,6 +188,7 @@ struct wayland
+     struct wp_pointer_warp_v1 *wp_pointer_warp_v1;
+     struct wp_alpha_modifier_v1 *wp_alpha_modifier_v1;
+     struct wp_color_manager_v1 *wp_color_manager_v1;
++    struct zxdg_decoration_manager_v1 *zxdg_decoration_manager_v1;
+     struct wayland_seat seat;
+     struct wayland_keyboard keyboard;
+     struct wayland_pointer pointer;
+@@ -294,6 +296,8 @@ struct wayland_surface
+             struct xdg_surface *xdg_surface;
+             struct xdg_toplevel *xdg_toplevel;
+             struct xdg_toplevel_icon_v1 *xdg_toplevel_icon;
++            struct zxdg_toplevel_decoration_v1 *zxdg_toplevel_decoration_v1;
++            enum zxdg_toplevel_decoration_v1_mode decoration_mode;
+         };
+         struct
+         {
+@@ -333,6 +337,8 @@ void color_management_init(void);
+ 
+ struct wayland_surface *wayland_surface_create(HWND hwnd);
+ void wayland_surface_destroy(struct wayland_surface *surface);
++BOOL wayland_surface_wants_server_decorations(UINT style, UINT ex_style);
++void wayland_surface_update_decoration(struct wayland_surface *surface);
+ void wayland_surface_make_toplevel(struct wayland_surface *surface);
+ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+                                      struct wayland_surface *parent);
+@@ -392,6 +398,10 @@ struct wayland_win_data
+     BOOL resizeable;
+     BOOL managed;
+     BOOL layered_attribs_set;
++    /* the compositor asked us to draw our own decorations */
++    BOOL client_side_decorations;
++    /* the decoration mode changed since the window frame was last updated */
++    BOOL decoration_changed;
+ };
+ 
+ struct wayland_win_data *wayland_win_data_get(HWND hwnd);
+@@ -468,6 +478,7 @@ BOOL WAYLAND_SetCursorPos(INT x, INT y);
+ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);
+ void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);
+ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style);
++BOOL WAYLAND_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask);
+ void WAYLAND_SetWindowText(HWND hwnd, LPCWSTR text);
+ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT *pos);
+ void WAYLAND_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags);
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+index 275a390..159ea5c 100644
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -45,6 +45,7 @@ static const struct user_driver_funcs waylanddrv_funcs =
+     .pSetCursorPos = WAYLAND_SetCursorPos,
+     .pSetLayeredWindowAttributes = WAYLAND_SetLayeredWindowAttributes,
+     .pSetWindowIcons = WAYLAND_SetWindowIcons,
++    .pGetWindowStyleMasks = WAYLAND_GetWindowStyleMasks,
+     .pSetWindowStyle = WAYLAND_SetWindowStyle,
+     .pSetWindowText = WAYLAND_SetWindowText,
+     .pSysCommand = WAYLAND_SysCommand,
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 270fdfb..e1e8e3c 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -249,6 +249,8 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
+ 
+     /* If we are not processing a compositor requested config, use the
+      * window state to determine and update the Wayland state. */
++    wayland_surface_update_decoration(surface);
++
+     if (!processing_config)
+     {
+         xdg_toplevel_set_min_size(surface->xdg_toplevel, 0, 0);
+@@ -417,14 +419,47 @@ void WAYLAND_DestroyWindow(HWND hwnd)
+  */
+ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects)
+ {
++    /* Get the managed state with win_data unlocked, see WAYLAND_WindowPosChanged.
++     * It is needed by WAYLAND_GetWindowStyleMasks before the window position
++     * changes. */
++    BOOL managed = is_window_managed(hwnd, swp_flags, FALSE);
+     struct wayland_win_data *data = wayland_win_data_get(hwnd);
+ 
+     TRACE("hwnd %p, swp_flags %04x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects(rects));
+ 
+     if (!data && !(data = wayland_win_data_create(hwnd, rects))) return FALSE;
+ 
++    data->managed = managed;
++
++    wayland_win_data_release(data);
++
++    return TRUE;
++}
++
++/***********************************************************************
++ *           WAYLAND_GetWindowStyleMasks
++ *
++ * Report the window styles whose frame parts the compositor draws, so that
++ * win32u leaves them out of the visible rect of the window.
++ */
++BOOL WAYLAND_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask)
++{
++    struct wayland_win_data *data;
++    BOOL server_side;
++
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    server_side = data->managed && !data->client_side_decorations &&
++                  wayland_surface_wants_server_decorations(style, ex_style);
+     wayland_win_data_release(data);
+ 
++    *style_mask = *ex_style_mask = 0;
++    if (server_side)
++    {
++        *style_mask = WS_CAPTION | WS_DLGFRAME | WS_THICKFRAME;
++        *ex_style_mask = WS_EX_DLGMODALFRAME;
++    }
++
++    TRACE("hwnd %p, style %#x, ex_style %#x -> server_side %u\n", hwnd, style, ex_style, server_side);
+     return TRUE;
+ }
+ 
+@@ -562,8 +597,8 @@ static void wayland_configure_window(HWND hwnd)
+      * Win32 runs the full restore sequence (clearing WS_MINIMIZE, restoring
+      * position/size, sending WM_SIZE, etc.), which triggers a new configure
+      * cycle. */
+-    restoring_from_minimize = surface->window.rect.left <= -32000 &&
+-                              surface->window.rect.top  <= -32000 &&
++    restoring_from_minimize = data->rects.window.left <= -32000 &&
++                              data->rects.window.top  <= -32000 &&
+                               surface->window.minimized;
+     if (restoring_from_minimize)
+     {
+@@ -577,8 +612,23 @@ static void wayland_configure_window(HWND hwnd)
+         return;
+     }
+ 
++    if (data->decoration_changed)
++    {
++        flags |= SWP_FRAMECHANGED;
++        data->decoration_changed = FALSE;
++    }
++
++    /* The compositor configures the size of the visible rect, which excludes
++     * the parts of the window frame that it draws itself. */
+     SetRect(&rect, 0, 0, width, height);
+     rect = map_rect_from_surface(surface, rect);
++    if (!IsRectEmpty(&rect))
++    {
++        rect.right += (data->rects.window.right - data->rects.window.left) -
++                      (data->rects.visible.right - data->rects.visible.left);
++        rect.bottom += (data->rects.window.bottom - data->rects.window.top) -
++                       (data->rects.visible.bottom - data->rects.visible.top);
++    }
+     OffsetRect(&rect, data->rects.window.left, data->rects.window.top);
+ 
+     wayland_win_data_release(data);
+diff --git a/dlls/winewayland.drv/xdg-decoration-unstable-v1.xml b/dlls/winewayland.drv/xdg-decoration-unstable-v1.xml
+new file mode 100644
+index 0000000..023589a
+--- /dev/null
++++ b/dlls/winewayland.drv/xdg-decoration-unstable-v1.xml
+@@ -0,0 +1,176 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="xdg_decoration_unstable_v1">
++  <copyright>
++    Copyright © 2018 Simon Ser
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="zxdg_decoration_manager_v1" version="2">
++    <description summary="window decoration manager">
++      This interface allows a compositor to announce support for server-side
++      decorations.
++
++      A window decoration is a set of window controls as deemed appropriate by
++      the party managing them, such as user interface components used to move,
++      resize and change a window's state.
++
++      A client can use this protocol to request being decorated by a supporting
++      compositor.
++
++      If compositor and client do not negotiate the use of a server-side
++      decoration using this protocol, clients continue to self-decorate as they
++      see fit.
++
++      Warning! The protocol described in this file is experimental and
++      backward incompatible changes may be made. Backward compatible changes
++      may be added together with the corresponding interface version bump.
++      Backward incompatible changes are done by bumping the version number in
++      the protocol and interface names and resetting the interface version.
++      Once the protocol is to be declared stable, the 'z' prefix and the
++      version number in the protocol and interface names are removed and the
++      interface version number is reset.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the decoration manager object">
++        Destroy the decoration manager. This doesn't destroy objects created
++        with the manager.
++      </description>
++    </request>
++
++    <request name="get_toplevel_decoration">
++      <description summary="create a new toplevel decoration object">
++        Create a new decoration object associated with the given toplevel.
++
++        For objects of version 1, creating an xdg_toplevel_decoration from an
++        xdg_toplevel which has a buffer attached or committed is a client
++        error, and any attempts by a client to attach or manipulate a buffer
++        prior to the first xdg_toplevel_decoration.configure event must also be
++        treated as errors.
++
++        For objects of version 2 or newer, creating an xdg_toplevel_decoration
++        from an xdg_toplevel which has a buffer attached or committed is
++        allowed. The initial decoration mode of the surface if a buffer is
++        already attached depends on whether a xdg_toplevel_decoration object
++        has been associated with the surface or not prior to this request.
++
++        If an xdg_toplevel_decoration was associated with the surface, then
++        destroyed without a surface commit, the previous decoration mode is
++        retained.
++
++        If no xdg_toplevel_decoration was associated with the surface prior to
++        this request, or if a surface commit has been performed after a previous
++        xdg_toplevel_decoration object associated with the surface was
++        destroyed, the decoration mode is assumed to be client-side.
++      </description>
++      <arg name="id" type="new_id" interface="zxdg_toplevel_decoration_v1"/>
++      <arg name="toplevel" type="object" interface="xdg_toplevel"/>
++    </request>
++  </interface>
++
++  <interface name="zxdg_toplevel_decoration_v1" version="2">
++    <description summary="decoration object for a toplevel surface">
++      The decoration object allows the compositor to toggle server-side window
++      decorations for a toplevel surface. The client can request to switch to
++      another mode.
++
++      The xdg_toplevel_decoration object must be destroyed before its
++      xdg_toplevel.
++    </description>
++
++    <enum name="error">
++      <entry name="unconfigured_buffer" value="0"
++        summary="xdg_toplevel has a buffer attached before configure"/>
++      <entry name="already_constructed" value="1"
++        summary="xdg_toplevel already has a decoration object"/>
++      <entry name="orphaned" value="2"
++        summary="xdg_toplevel destroyed before the decoration object"/>
++      <entry name="invalid_mode" value="3" summary="invalid mode"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the decoration object">
++        Switch back to a mode without any server-side decorations at the next
++        commit, unless a new xdg_toplevel_decoration is created for the surface
++        first.
++      </description>
++    </request>
++
++    <enum name="mode">
++      <description summary="window decoration modes">
++        These values describe window decoration modes.
++      </description>
++      <entry name="client_side" value="1"
++        summary="no server-side window decoration"/>
++      <entry name="server_side" value="2"
++        summary="server-side window decoration"/>
++    </enum>
++
++    <request name="set_mode">
++      <description summary="set the decoration mode">
++        Set the toplevel surface decoration mode. This informs the compositor
++        that the client prefers the provided decoration mode.
++
++        After requesting a decoration mode, the compositor will respond by
++        emitting an xdg_surface.configure event. The client should then update
++        its content, drawing it without decorations if the received mode is
++        server-side decorations. The client must also acknowledge the configure
++        when committing the new content (see xdg_surface.ack_configure).
++
++        The compositor can decide not to use the client's mode and enforce a
++        different mode instead.
++
++        Clients whose decoration mode depend on the xdg_toplevel state may send
++        a set_mode request in response to an xdg_surface.configure event and wait
++        for the next xdg_surface.configure event to prevent unwanted state.
++        Such clients are responsible for preventing configure loops and must
++        make sure not to send multiple successive set_mode requests with the
++        same decoration mode.
++
++        If an invalid mode is supplied by the client, the invalid_mode protocol
++        error is raised by the compositor.
++      </description>
++      <arg name="mode" type="uint" enum="mode" summary="the decoration mode"/>
++    </request>
++
++    <request name="unset_mode">
++      <description summary="unset the decoration mode">
++        Unset the toplevel surface decoration mode. This informs the compositor
++        that the client doesn't prefer a particular decoration mode.
++
++        This request has the same semantics as set_mode.
++      </description>
++    </request>
++
++    <event name="configure">
++      <description summary="notify a decoration mode change">
++        The configure event configures the effective decoration mode. The
++        configured state should not be applied immediately. Clients must send an
++        ack_configure in response to this event. See xdg_surface.configure and
++        xdg_surface.ack_configure for details.
++
++        A configure event can be sent at any time. The specified mode must be
++        obeyed by the client.
++      </description>
++      <arg name="mode" type="uint" enum="mode" summary="the decoration mode"/>
++    </event>
++  </interface>
++</protocol>

@@ -1,0 +1,2 @@
+Title: Let the Wayland compositor draw window decorations through xdg-decoration
+Fixes: Roblox Studio: windows are drawn with Wine's own title bar and frame instead of the desktop's native decorations
