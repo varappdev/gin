@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Rank Ubuntu archive mirrors by measured download speed and point apt at them,
-# fastest first, through apt's mirror+file: method (which falls back down the list
-# when a mirror fails). Ubuntu's own mirrors sometimes stall on large files, which
-# turns a one-minute install into twenty.
+# fastest first, through apt's mirror+file: method (priority:N per line, so apt
+# tries them in that order and falls back down the list when a mirror fails).
+# Ubuntu's own mirrors sometimes stall on large files, which turns a one-minute
+# install into twenty.
 #
 # Candidates: the runner's existing mirror list (if any) plus a few large mirrors.
 # Each is timed on the same byte range of a file that never changes for a release.
@@ -46,7 +47,8 @@ echo "Mirror speeds (MiB/s):"
 awk '{ printf "  %8.1f  %s\n", $1 / 1048576, $2 }' "$tmp/ranked"
 
 # Keep every mirror that answered at all, fastest first; dead ones are dropped.
-awk '$1 > 0 { print $2 }' "$tmp/ranked" | sudo tee "$LIST" >/dev/null
+# Without an explicit priority apt picks among the listed mirrors at random.
+awk '$1 > 0 { printf "%s\tpriority:%d\n", $2, ++n }' "$tmp/ranked" | sudo tee "$LIST" >/dev/null
 if [[ ! -s "$LIST" ]]; then
     echo "No mirror answered; leaving apt sources unchanged." >&2
     exit 0
