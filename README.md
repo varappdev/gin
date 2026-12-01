@@ -22,7 +22,8 @@ gin/
 ## Quick start
 
 ```sh
-# 1. Get a Wine source tree at the pinned commit (into ./wine by default)
+# 1. Get a Wine source tree at the pinned commit (into ./wine by default).
+#    Shallow (depth 1) by default; WINE_DEPTH=0 fetches full history.
 ./scripts/fetch-wine.sh
 
 # 2. Apply every enabled patchset

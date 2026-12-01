@@ -456,6 +456,8 @@ $RECYCLE.BIN/
 
 # Local Wine source tree checked out by scripts/fetch-wine.sh
 /wine/
+# Out-of-tree Wine build
+/build/
 # Wine prefix used to run Roblox Studio during verification
 /prefix/
 # Leftovers from failed patch application
