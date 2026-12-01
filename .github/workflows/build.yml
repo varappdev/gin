@@ -41,11 +41,19 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          # Ubuntu's archive mirrors sometimes stall on large files: give up on a
+          # stalled mirror quickly and fall through to the next one in the list.
+          printf '%s\n' 'Acquire::Retries "5";' 'Acquire::http::Timeout "30";' \
+            | sudo tee /etc/apt/apt.conf.d/99gin-retries >/dev/null
+          # Skip rebuilding the man-db index after every package.
+          sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
+          # Only the win32-threads mingw variants: the plain gcc-mingw-w64-* metapackages
+          # pull in the posix variants as well, roughly doubling the download.
           sudo apt-get install -y --no-install-recommends \
             build-essential ccache flex bison gettext pkg-config \
-            gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
-            g++-mingw-w64-x86-64 g++-mingw-w64-i686 \
+            gcc-mingw-w64-x86-64-win32 gcc-mingw-w64-i686-win32 \
+            g++-mingw-w64-x86-64-win32 g++-mingw-w64-i686-win32 \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
             libva-dev libpcsclite-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev libxkbregistry-dev \
