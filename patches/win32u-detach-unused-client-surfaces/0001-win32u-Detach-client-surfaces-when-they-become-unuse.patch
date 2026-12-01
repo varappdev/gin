@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Tue, 1 Dec 2026 14:36:53 +0000
+Subject: [PATCH] win32u: Detach client surfaces when they become unused.
+
+When a Vulkan surface or an OpenGL drawable is destroyed, its client
+surface is kept in the unused list for reuse, but the driver was never
+told. Its host surface stayed attached to the window and kept showing its
+last frame on top of the window contents, without following later moves,
+resizes or hides of the window, as update_client_surfaces() only updates
+used surfaces.
+
+Detach it from the window when it becomes unused. A reused surface is
+updated by get_unused_client_surface(), which attaches it again.
+---
+ dlls/win32u/window.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 557b8b9..bc06f9b 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -504,6 +504,9 @@ void use_window_client_surface( struct client_surface *surface, BOOL use )
+         list_remove( &surface->entry ); /* remove it from client_surfaces, if it was used */
+         list_add_head( &unused_surfaces, &surface->entry ); /* add it to the head, so we discard older ones */
+         client_surface_add_ref( surface );
++        /* nothing presents to it anymore, detach it so its last frame doesn't stay visible
++         * over the window; get_unused_client_surface updates it again if it is reused. */
++        surface->funcs->detach( surface );
+     }
+ 
+     pthread_mutex_unlock( &surfaces_lock );

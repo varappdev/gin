@@ -1,0 +1,2 @@
+Title: Detach client surfaces from their window when they become unused
+Fixes: Roblox Studio: after opening a place, the Start Page stays frozen over the viewport and does not follow window resizes
