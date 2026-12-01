@@ -13,12 +13,14 @@ on:
       - 'scripts/**'
       - 'upstream-commit'
       - '.github/workflows/build.yml'
+      - '.github/scripts/**'
   pull_request:
     paths:
       - 'patches/**'
       - 'scripts/**'
       - 'upstream-commit'
       - '.github/workflows/build.yml'
+      - '.github/scripts/**'
   workflow_dispatch:
 
 concurrency:
@@ -47,6 +49,7 @@ jobs:
             | sudo tee /etc/apt/apt.conf.d/99gin-retries >/dev/null
           # Skip rebuilding the man-db index after every package.
           sudo rm -f /var/lib/man-db/auto-update
+          .github/scripts/rank-apt-mirrors.sh
           sudo apt-get update
           # Only the win32-threads mingw variants: the plain gcc-mingw-w64-* metapackages
           # pull in the posix variants as well, roughly doubling the download.
