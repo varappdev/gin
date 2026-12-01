@@ -1,0 +1,3 @@
+Title: Make mouse look that recenters the cursor smooth and locked on the Wayland driver
+Fixes: Roblox Studio: holding right click to move the camera jitters, and turning left or up is faster than right or down
+Fixes: Roblox Studio: the cursor visibly vibrates in place while holding right click to move the camera

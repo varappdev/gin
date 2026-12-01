@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Tue, 1 Dec 2026 17:01:28 +0000
+Subject: [PATCH 1/2] winewayland: Keep sub-pixel pointer position across
+ cursor warps.
+
+Applications such as Roblox Studio implement mouse look by moving the
+cursor back to a fixed point after every move and measuring how far it
+went. Truncating the fractional position towards zero turned small moves
+up or left into a full pixel and dropped small moves down or right, and
+the warp then discarded the remainder, making motion jittery and faster
+in one direction than the other.
+---
+ dlls/winewayland.drv/wayland_pointer.c | 43 ++++++++++++++++++++++----
+ dlls/winewayland.drv/waylanddrv.h      |  4 +++
+ 2 files changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 0c190a9..4f4f686 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -124,10 +124,12 @@ static HWND wayland_pointer_get_focused_hwnd(void)
+ 
+ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+ {
++    struct wayland_pointer *pointer = &process_wayland.pointer;
+     INPUT input = {0};
+     RECT *window_rect;
+     HWND hwnd;
+-    POINT screen = { wl_fixed_to_double(sx), wl_fixed_to_double(sy) };
++    POINT screen;
++    double x, y;
+     struct wayland_surface *surface;
+     struct wayland_win_data *data;
+ 
+@@ -141,7 +143,19 @@ static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
+ 
+     window_rect = &surface->window.rect;
+ 
+-    screen = map_point_from_surface(surface, screen);
++    /* Round down from the exact position, so that the fractional part is the
++     * same in every direction, and remember it so a warp can preserve it. */
++    x = wl_fixed_to_double(sx) * surface->window.scale;
++    y = wl_fixed_to_double(sy) * surface->window.scale;
++    screen.x = floor(x);
++    screen.y = floor(y);
++
++    pthread_mutex_lock(&pointer->mutex);
++    pointer->motion_hwnd = hwnd;
++    pointer->motion_frac_x = x - screen.x;
++    pointer->motion_frac_y = y - screen.y;
++    pthread_mutex_unlock(&pointer->mutex);
++
+     screen.x += window_rect->left;
+     screen.y += window_rect->top;
+     /* Sometimes, due to rounding, we may end up with pointer coordinates
+@@ -1016,6 +1030,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     struct wayland_win_data *data;
+     RECT confine_rect;
+     POINT cursor_pos, warp;
++    double warp_x = 0.0, warp_y = 0.0, scale = 1.0;
+ 
+     TRACE("clip=%s reset=%d\n", wine_dbgstr_rect(clip), reset);
+ 
+@@ -1029,6 +1044,9 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+         if (clip) wayland_surface_calc_confine(surface, clip, &confine_rect);
+         warp.x = cursor_pos.x - surface->window.rect.left;
+         warp.y = cursor_pos.y - surface->window.rect.top;
++        warp_x = warp.x;
++        warp_y = warp.y;
++        scale = surface->window.scale;
+         warp = map_point_to_surface(surface, warp);
+     }
+     wayland_win_data_release(data);
+@@ -1038,15 +1056,28 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     {
+         if (process_wayland.wp_pointer_warp_v1)
+         {
++            /* Keep the sub-pixel part of the position across the warp, otherwise
++             * applications that recenter the cursor after every move, measuring
++             * the distance, lose motion smaller than a pixel, and lose it
++             * unevenly depending on direction. */
++            if (pointer->motion_hwnd == hwnd)
++            {
++                /* Stay below the next pixel once converted to wl_fixed_t. */
++                warp_x += fmin(pointer->motion_frac_x, 255.0 / 256.0);
++                warp_y += fmin(pointer->motion_frac_y, 255.0 / 256.0);
++            }
++            warp_x /= scale;
++            warp_y /= scale;
++
+             wp_pointer_warp_v1_warp_pointer(
+                     process_wayland.wp_pointer_warp_v1,
+                     wl_surface,
+                     pointer->wl_pointer,
+-                    wl_fixed_from_int(warp.x),
+-                    wl_fixed_from_int(warp.y),
++                    wl_fixed_from_double(warp_x),
++                    wl_fixed_from_double(warp_y),
+                     pointer->enter_serial);
+-            TRACE("warp_pointer hwnd=%p wayland_xy=%s screen_xy=%s\n",
+-                    hwnd, wine_dbgstr_point(&warp), wine_dbgstr_point(&cursor_pos));
++            TRACE("warp_pointer hwnd=%p wayland_xy=%.2f,%.2f screen_xy=%s\n",
++                    hwnd, warp_x, warp_y, wine_dbgstr_point(&cursor_pos));
+         }
+         else
+         {
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 4a78937..7e1ba9b 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -122,6 +122,10 @@ struct wayland_pointer
+     struct wayland_cursor cursor;
+     double accum_x;
+     double accum_y;
++    /* Sub-pixel part of the last absolute position, in window coordinates. */
++    HWND motion_hwnd;
++    double motion_frac_x;
++    double motion_frac_y;
+     pthread_mutex_t mutex;
+ };
+ 

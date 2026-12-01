@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Tue, 1 Dec 2026 17:05:25 +0000
+Subject: [PATCH 2/2] winewayland: Lock the pointer when an application keeps
+ recentering it.
+
+Applications such as Roblox Studio implement mouse look without
+ClipCursor, by moving the cursor back to the same point after every move
+while a button is held. On Windows the cursor appears still, but under
+Wayland the compositor draws each move before the warp undoes it, so the
+cursor visibly vibrates. When a second warp to the same point happens
+while a button is held, lock the pointer and send relative motion until
+the buttons are released.
+---
+ dlls/winewayland.drv/wayland_pointer.c | 42 ++++++++++++++++++++++++--
+ dlls/winewayland.drv/waylanddrv.h      |  7 +++++
+ dlls/winewayland.drv/window.c          |  3 ++
+ 3 files changed, 49 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 4f4f686..aae2f84 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -211,6 +211,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->focused_hwnd = hwnd;
+     pointer->enter_serial = serial;
++    pointer->buttons_held = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+     /* The cursor is undefined at every enter, so we set it again with
+@@ -277,6 +278,22 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->button_serial = state == WL_POINTER_BUTTON_STATE_PRESSED ?
+                              serial : 0;
++    if (state == WL_POINTER_BUTTON_STATE_PRESSED)
++    {
++        pointer->buttons_held++;
++        pointer->warp_seen = FALSE;
++    }
++    else if (pointer->buttons_held && !--pointer->buttons_held)
++    {
++        pointer->warp_seen = FALSE;
++        if (pointer->warp_lock)
++        {
++            /* Unlock from the foreground thread, which owns the constraint. */
++            pointer->warp_lock = FALSE;
++            if (pointer->constraint_hwnd)
++                NtUserPostMessage(pointer->constraint_hwnd, WM_WAYLAND_REAPPLY_CLIP, 0, 0);
++        }
++    }
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+     TRACE("hwnd=%p button=%#x state=%u\n", hwnd, button, state);
+@@ -887,11 +904,12 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
+     }
+ 
+     is_visible = pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
++    if (!wl_surface) pointer->warp_lock = FALSE;
+     needs_lock = wl_surface &&
+-                 ((confine_rect && !is_visible) || force_lock) &&
++                 ((confine_rect && !is_visible) || force_lock || pointer->warp_lock) &&
+                  pointer->wl_pointer;
+     needs_confine = wl_surface && confine_rect && is_visible && !force_lock &&
+-                    pointer->wl_pointer;
++                    !pointer->warp_lock && pointer->wl_pointer;
+ 
+     if (!needs_confine && pointer->zwp_confined_pointer_v1)
+     {
+@@ -966,7 +984,7 @@ static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
+         }
+     }
+ 
+-    needs_relative = !is_visible && pointer->constraint_hwnd &&
++    needs_relative = (!is_visible || pointer->warp_lock) && pointer->constraint_hwnd &&
+                      pointer->constraint_hwnd == pointer->focused_hwnd;
+ 
+     if (needs_relative && !pointer->relative_mode && pointer->zwp_relative_pointer_v1)
+@@ -1052,6 +1070,24 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     wayland_win_data_release(data);
+ 
+     pthread_mutex_lock(&pointer->mutex);
++    if (wl_surface && pointer->pending_warp && pointer->buttons_held &&
++        hwnd == pointer->focused_hwnd && process_wayland.zwp_relative_pointer_manager_v1)
++    {
++        /* Warping to the same point twice while a button is held means the
++         * application recenters the cursor to measure motion. On Windows the
++         * cursor appears still, but here the compositor would draw every move
++         * before the warp undoes it, so lock the pointer and send relative
++         * motion instead, until the buttons are released. */
++        if (pointer->warp_seen && pointer->last_warp.x == cursor_pos.x &&
++            pointer->last_warp.y == cursor_pos.y)
++        {
++            TRACE("Locking for repeated warps to %s\n", wine_dbgstr_point(&cursor_pos));
++            pointer->warp_lock = TRUE;
++            pointer->pending_warp = FALSE;
++        }
++        pointer->warp_seen = TRUE;
++        pointer->last_warp = cursor_pos;
++    }
+     if (wl_surface && pointer->pending_warp)
+     {
+         if (process_wayland.wp_pointer_warp_v1)
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 7e1ba9b..1f59379 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -72,6 +72,7 @@ enum wayland_window_message
+     WM_WAYLAND_INIT_DISPLAY_DEVICES = WM_WINE_FIRST_DRIVER_MSG,
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_SET_FOREGROUND,
++    WM_WAYLAND_REAPPLY_CLIP,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -117,6 +118,12 @@ struct wayland_pointer
+     HWND constraint_hwnd;
+     BOOL relative_mode;
+     BOOL pending_warp;
++    /* Locked because the application keeps warping the cursor back to the same
++     * point while a button is held, to measure motion (mouse look). */
++    BOOL warp_lock;
++    BOOL warp_seen;
++    POINT last_warp;
++    int buttons_held;
+     uint32_t enter_serial;
+     uint32_t button_serial;
+     struct wayland_cursor cursor;
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index e1e8e3c..b73f043 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -676,6 +676,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_SET_FOREGROUND:
+         NtUserSetForegroundWindowInternal(hwnd);
+         return 0;
++    case WM_WAYLAND_REAPPLY_CLIP:
++        if (hwnd == NtUserGetForegroundWindow()) reapply_cursor_clipping();
++        return 0;
+     default:
+         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
+         return 0;
