@@ -1,0 +1,156 @@
+name: Build
+
+# Builds Wine at upstream-commit with every enabled patchset applied, using the
+# Wayland driver and WoW64 (x86_64 + i386 PE), and packages it as a relocatable
+# tar.xz. Pushing a v* tag also attaches the tarball to a GitHub release.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - 'upstream-commit'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - 'upstream-commit'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ccache flex bison gettext pkg-config \
+            gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+            g++-mingw-w64-x86-64 g++-mingw-w64-i686 \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+            libva-dev libpcsclite-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libxkbregistry-dev \
+            libegl-dev libgl-dev libvulkan-dev \
+            libfreetype-dev libfontconfig-dev libgnutls28-dev \
+            libasound2-dev libpulse-dev libdbus-1-dev libudev-dev libusb-1.0-0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libsdl2-dev libcups2-dev libkrb5-dev libpcap-dev libv4l-dev \
+            libunwind-dev libsane-dev libsmbclient-dev libgphoto2-dev \
+            ocl-icd-opencl-dev
+
+      - name: Resolve version
+        id: ver
+        run: |
+          upstream="$(grep -v '^\s*#' upstream-commit | tr -d '[:space:]')"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            name="gin-$GITHUB_REF_NAME-$upstream"
+          else
+            name="gin-$upstream-$(git rev-parse --short HEAD)"
+          fi
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch Wine
+        run: ./scripts/fetch-wine.sh wine
+
+      - name: Apply patchsets
+        run: ./scripts/apply.sh --no-commit --all wine
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ steps.ver.outputs.upstream }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ steps.ver.outputs.upstream }}-
+            ccache-
+
+      - name: Configure
+        run: |
+          mkdir -p build
+          cd build
+          ../wine/configure \
+            --prefix=/usr \
+            --enable-archs=x86_64,i386 \
+            --with-wayland \
+            --without-x \
+            --disable-tests \
+            CC="ccache gcc" CXX="ccache g++" \
+            x86_64_CC="ccache x86_64-w64-mingw32-gcc" \
+            x86_64_CXX="ccache x86_64-w64-mingw32-g++" \
+            i386_CC="ccache i686-w64-mingw32-gcc" \
+            i386_CXX="ccache i686-w64-mingw32-g++" \
+            CFLAGS="-O2" CROSSCFLAGS="-O2"
+
+      - name: Build
+        run: make -C build -j"$(nproc)"
+
+      - name: Install
+        run: |
+          stage="$PWD/stage/${{ steps.ver.outputs.name }}"
+          make -C build install-lib prefix="$stage"
+          # Strip debug info: ELF with the host strip, PE with the matching mingw strip
+          # (strip skips and complains about any file it doesn't understand).
+          find "$stage" -type f -exec sh -c \
+            'file -b "$1" | grep -q "^ELF" && strip --strip-unneeded "$1" || true' _ {} \;
+          find "$stage/lib/wine/x86_64-windows" -type f \
+            -exec x86_64-w64-mingw32-strip --strip-unneeded {} + 2>/dev/null || true
+          find "$stage/lib/wine/i386-windows" -type f \
+            -exec i686-w64-mingw32-strip --strip-unneeded {} + 2>/dev/null || true
+          du -sh "$stage"
+          cp LICENSE "$stage/LICENSE.gin"
+          cp upstream-commit "$stage/"
+          ccache -s
+
+      - name: Package
+        run: |
+          tar -C stage -cf - "${{ steps.ver.outputs.name }}" \
+            | xz -T0 -9e > "${{ steps.ver.outputs.name }}.tar.xz"
+          sha256sum "${{ steps.ver.outputs.name }}.tar.xz" > "${{ steps.ver.outputs.name }}.tar.xz.sha256"
+          ls -lh "${{ steps.ver.outputs.name }}".tar.xz*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ver.outputs.name }}
+          path: |
+            ${{ steps.ver.outputs.name }}.tar.xz
+            ${{ steps.ver.outputs.name }}.tar.xz.sha256
+          compression-level: 0
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

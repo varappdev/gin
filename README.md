@@ -38,6 +38,14 @@ mkdir -p build && cd build && ../wine/configure --with-wayland && make -j"$(npro
 
 Run `./scripts/apply.sh --help` for all options (`--list`, `--dry-run`, `--no-commit`, …).
 
+## Prebuilt builds
+
+`.github/workflows/build.yml` builds Wine with every enabled patchset (WoW64, Wayland
+driver, no X11) and packages it as a relocatable `gin-*.tar.xz`. It runs on pushes and PRs
+that touch `patches/`, `scripts/` or `upstream-commit`, and can also be started by hand. Each
+run uploads the tarball as an artifact; pushing a `v*` tag also attaches it to a GitHub
+release. Extract it anywhere and run `<dir>/bin/wine`.
+
 ## Patchset definition file
 
 Each patchset directory contains a `definition` file with `Key: value` lines:
