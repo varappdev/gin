@@ -1,0 +1,2 @@
+Title: Skip bitmap-only TrueType fonts that have no EBDT table
+Fixes: Roblox Studio: crashes when rendering emoji fonts

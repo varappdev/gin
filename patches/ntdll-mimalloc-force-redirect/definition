@@ -1,0 +1,2 @@
+Title: Make mimalloc in Studio redirect the process allocator instead of crashing
+Fixes: Roblox Studio: versions that ship mimalloc crash

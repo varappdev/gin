@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: effects3d <effects3dee@gmail.com>
+Date: Sun, 30 Aug 2026 22:12:37 +0200
+Subject: [PATCH] ntdll: HACK: Search for ucrtbase using common rules.
+
+Fixes non-fatal import errors under versions of Roblox Studio that
+ship mimalloc.
+
+Source: Proton-Wine commit: d9e1c67bc93c8af2247cab1d0c17e491127a5a1b
+Source: https://github.com/vinegarhq/kombucha
+---
+ dlls/ntdll/loader.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index d0c2145..b0b31f3 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -2754,6 +2754,7 @@ static NTSTATUS open_known_dll( const WCHAR *libname, UNICODE_STRING *nt_name, W
+     OBJECT_ATTRIBUTES attr;
+ 
+     if (!known_dlls_ntdir) return STATUS_DLL_NOT_FOUND;
++    if (libname && !_wcsicmp( libname, L"ucrtbase.dll" )) return STATUS_DLL_NOT_FOUND;
+     RtlInitUnicodeString( &str, libname );
+     InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, known_dlls_ntdir, NULL );
+     if ((status = NtOpenSection( mapping, MAXIMUM_ALLOWED, &attr ))) return status;
+@@ -3280,7 +3281,14 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
+ 
+         if (status == STATUS_SUCCESS)
+         {
++            static const WCHAR ucrtbase[] = L"ucrtbase.dll";
++            unsigned int len;
++
+             TRACE ("found %s for %s\n", debugstr_w(fullname), debugstr_w(libname) );
++            len = wcslen( fullname );
++            if (len > ARRAY_SIZE(ucrtbase) - 1 && !_wcsicmp( fullname + len - (ARRAY_SIZE(ucrtbase) - 1), ucrtbase )
++                && (*pwm = find_basename_module( ucrtbase )))
++                return STATUS_SUCCESS;
+             libname = fullname;
+         }
+         else

@@ -1,0 +1,2 @@
+Title: Keep LFH block groups alive up to the peak a bin has used
+Fixes: Roblox Studio: playtesting takes longer to load after each run

@@ -1,0 +1,2 @@
+Title: Treat DLLs whose vendor is DXVK like Microsoft ones when choosing the load order
+Fixes: Roblox Studio: DXVK DLLs are not used (https://github.com/vinegarhq/vinegar/issues/871)
