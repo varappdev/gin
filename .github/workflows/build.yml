@@ -14,6 +14,7 @@ on:
       - 'upstream-commit'
       - '.github/workflows/build.yml'
       - '.github/scripts/**'
+      - '.github/disabled-modules'
   pull_request:
     paths:
       - 'patches/**'
@@ -21,6 +22,7 @@ on:
       - 'upstream-commit'
       - '.github/workflows/build.yml'
       - '.github/scripts/**'
+      - '.github/disabled-modules'
   workflow_dispatch:
 
 concurrency:
@@ -97,6 +99,8 @@ jobs:
 
       - name: Configure
         run: |
+          mapfile -t disabled < <(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' \
+            -e 's/^[[:space:]]*/--disable-/' -e 's/[[:space:]]*$//' .github/disabled-modules)
           mkdir -p build
           cd build
           ../wine/configure \
@@ -110,7 +114,8 @@ jobs:
             x86_64_CXX="ccache x86_64-w64-mingw32-g++" \
             i386_CC="ccache i686-w64-mingw32-gcc" \
             i386_CXX="ccache i686-w64-mingw32-g++" \
-            CFLAGS="-O2" CROSSCFLAGS="-O2"
+            CFLAGS="-O2" CROSSCFLAGS="-O2" \
+            "${disabled[@]}"
 
       - name: Build
         run: make -C build -j"$(nproc)"
