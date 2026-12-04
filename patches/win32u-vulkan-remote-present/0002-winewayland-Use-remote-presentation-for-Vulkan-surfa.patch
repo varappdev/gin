@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Fri, 4 Dec 2026 21:19:01 +0000
+Subject: [PATCH 2/2] winewayland: Use remote presentation for Vulkan surfaces
+ of other process toplevels.
+
+A wl_surface is only shown as a subsurface of a toplevel of the same
+process, so a Vulkan surface for a child window of another process
+toplevel was never shown, and presentation waits never completed.
+---
+ dlls/winewayland.drv/vulkan.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/dlls/winewayland.drv/vulkan.c b/dlls/winewayland.drv/vulkan.c
+index b2c435cb..5473a4db 100644
+--- a/dlls/winewayland.drv/vulkan.c
++++ b/dlls/winewayland.drv/vulkan.c
+@@ -38,6 +38,15 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
+ 
+ static const struct vulkan_driver_funcs wayland_vulkan_driver_funcs;
+ 
++static BOOL is_other_process_toplevel(HWND hwnd)
++{
++    HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
++    DWORD pid;
++
++    if (!toplevel || !NtUserGetWindowThread(toplevel, &pid)) return FALSE;
++    return pid != GetCurrentProcessId();
++}
++
+ static VkResult wayland_vulkan_surface_create(struct client_surface *client, const struct vulkan_instance *instance, VkSurfaceKHR *handle)
+ {
+     VkResult res;
+@@ -47,6 +56,14 @@ static VkResult wayland_vulkan_surface_create(struct client_surface *client, con
+ 
+     TRACE("%s %p %p\n", debugstr_client_surface(client), instance, handle);
+ 
++    /* Our wl_surfaces can only be shown as part of a toplevel owned by this
++     * process, let win32u present through the toplevel's process instead. */
++    if (is_other_process_toplevel(hwnd))
++    {
++        TRACE("Window %p toplevel belongs to another process\n", hwnd);
++        return VK_WINE_ERROR_PRESENT_REMOTE;
++    }
++
+     create_info_host.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+     create_info_host.pNext = NULL;
+     create_info_host.flags = 0; /* reserved */
