@@ -1,0 +1,3 @@
+Title: Make owned windows such as dialogs children of their owner's toplevel on the Wayland driver
+Fixes: Roblox Studio: on tiling compositors, dialogs such as the loading and save confirmation dialogs open as tiled windows instead of floating
+Depends: winewayland-server-side-decorations
