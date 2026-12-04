@@ -1,4 +1,4 @@
-Title: Default to native MSVC runtimes, win8 for WebView2, and Sans for Arial
-Fixes: Roblox Studio: WebView2 needs DirectComposition, which Wine lacks, on Windows 8.1 and later
+Title: Default to native MSVC runtimes and Sans for Arial, and (HACK) report Windows 8 to WebView2
+Fixes: Roblox Studio: WebView2 needs DirectComposition, which Wine lacks, on Windows 8.1 and later (0002, HACK)
 Fixes: Roblox Studio: WebView2 falls back to a bad font when Arial is not installed
 Depends: ntdll-ucrtbase-native

@@ -1,16 +1,16 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: effects3d <effects3dee@gmail.com>
 Date: Sun, 27 Sep 2026 14:41:16 +0200
-Subject: [PATCH] wine.inf: Add default DLL, version and font overrides for
- Roblox Studio.
+Subject: [PATCH 1/2] wine.inf: Add default DLL and font overrides for Roblox
+ Studio.
 
 Source: https://github.com/vinegarhq/kombucha
 ---
- loader/wine.inf.in | 20 ++++++++++++++++++++
- 1 file changed, 20 insertions(+)
+ loader/wine.inf.in | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
 
 diff --git a/loader/wine.inf.in b/loader/wine.inf.in
-index 3ca8f7b..2c211d5 100644
+index 3ca8f7b6..89c0450b 100644
 --- a/loader/wine.inf.in
 +++ b/loader/wine.inf.in
 @@ -63,6 +63,7 @@ AddReg=\
@@ -21,7 +21,7 @@ index 3ca8f7b..2c211d5 100644
      LicenseInformation,\
      MCI,\
      Misc,\
-@@ -1359,3 +1360,22 @@ InfFiles  = 17
+@@ -1359,3 +1360,19 @@ InfFiles  = 17
  NlsFiles  = 11
  SortFiles = 10,globalization\sorting
  WinmdFiles = 11,winmetadata
@@ -39,8 +39,5 @@ index 3ca8f7b..2c211d5 100644
 +HKCU,Software\Wine\DllOverrides,"vccorlib140",0x2,"native,builtin"
 +HKCU,Software\Wine\DllOverrides,"vcruntime140",0x2,"native,builtin"
 +HKCU,Software\Wine\DllOverrides,"vcruntime140_1",0x2,"native,builtin"
-+; WebView2 requires DirectComposition on Windows versions >=8.1, which Wine doesn't support, so spoof the Windows version to 8.
-+; As of 2026-08-30, the dcomp-DCompositionCreateDevice2 patchset in Wine Staging causes WebView2 to always flicker when the Creator Store tab isn't selected.
-+HKCU,Software\Wine\AppDefaults\msedgewebview2.exe,"Version",0x2,"win8"
 +; WebView2 uses Arial as its font, which is proprietary and doesn't come pre-installed on most Linux distributions, so force it to use Sans.
 +HKCU,Software\Wine\Fonts\Replacements,"Arial",0x2,"Sans"

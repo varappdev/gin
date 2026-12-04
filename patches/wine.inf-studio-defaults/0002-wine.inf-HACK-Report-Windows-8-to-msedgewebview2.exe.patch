@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: effects3d <effects3dee@gmail.com>
+Date: Sun, 27 Sep 2026 14:41:16 +0200
+Subject: [PATCH 2/2] wine.inf: HACK: Report Windows 8 to msedgewebview2.exe.
+
+On Windows 8.1 and later the WebView2 viz compositor requires
+DirectComposition: its GPU process calls DCompositionCreateDevice and
+stops on a CHECK when that fails, for hardware and software compositing
+alike. Wine's dcomp only has stubs, so WebView2 crashes six times and
+gives up. Windows 8 makes it skip DirectComposition. Valve's Proton,
+and Proton-GE, report Windows 7 for the same reason.
+
+Remove once DirectComposition is implemented.
+
+Source: https://github.com/vinegarhq/kombucha
+---
+ loader/wine.inf.in | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 89c0450b..1eb75d3a 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -1374,5 +1374,10 @@ HKCU,Software\Wine\DllOverrides,"ucrtbase",0x2,"native,builtin"
+ HKCU,Software\Wine\DllOverrides,"vccorlib140",0x2,"native,builtin"
+ HKCU,Software\Wine\DllOverrides,"vcruntime140",0x2,"native,builtin"
+ HKCU,Software\Wine\DllOverrides,"vcruntime140_1",0x2,"native,builtin"
++; HACK: Report Windows 8 to WebView2. On Windows 8.1 and later its viz compositor requires
++; DirectComposition (DCompositionCreateDevice), which Wine does not implement, and its GPU
++; process crashes on a CHECK when the call fails. Remove once dcomp is implemented.
++; As of 2026-08-30, the dcomp-DCompositionCreateDevice2 patchset in Wine Staging causes WebView2 to always flicker when the Creator Store tab isn't selected.
++HKCU,Software\Wine\AppDefaults\msedgewebview2.exe,"Version",0x2,"win8"
+ ; WebView2 uses Arial as its font, which is proprietary and doesn't come pre-installed on most Linux distributions, so force it to use Sans.
+ HKCU,Software\Wine\Fonts\Replacements,"Arial",0x2,"Sans"
