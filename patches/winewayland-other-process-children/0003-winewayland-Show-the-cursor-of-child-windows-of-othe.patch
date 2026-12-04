@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Fri, 4 Dec 2026 22:09:15 +0000
+Subject: [PATCH 3/3] winewayland: Show the cursor of child windows of other
+ processes.
+
+Child windows of other processes, such as embedded web browsers, share
+the input of their parent window thread, and the parent process may
+then be asked to show their cursor. Cursor objects only exist in the
+process that created them, so the cursor could not be read and was
+cleared, hiding the pointer.
+
+Post a message to the process of the window under the pointer instead,
+asking for the cursor shape, which it posts back and we show with the
+cursor shape protocol. Waiting for the reply would block the input we
+share with that process, so show the default cursor until it arrives.
+---
+ dlls/winewayland.drv/wayland_pointer.c | 155 +++++++++++++++++++++++--
+ dlls/winewayland.drv/waylanddrv.h      |   5 +
+ dlls/winewayland.drv/window.c          |   6 +
+ 3 files changed, 156 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index aae2f843..8d4e8872 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -756,23 +756,133 @@ static enum wp_cursor_shape_device_v1_shape cursor_shape_from_info(ICONINFOEXW *
+     return shape;
+ }
+ 
+-static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
++/**********************************************************************
++ *          wayland_pointer_get_cursor_shape
++ *
++ * Returns the cursor shape matching a cursor of this process, or 0.
++ */
++UINT wayland_pointer_get_cursor_shape(HCURSOR hcursor, UINT proto_version)
+ {
+-    struct wayland_pointer *pointer = &process_wayland.pointer;
+     ICONINFOEXW info = {0};
+-    enum wp_cursor_shape_device_v1_shape shape = 0;
+-    uint32_t proto_version;
++    UINT shape;
+ 
+-    if (!process_wayland.wp_cursor_shape_manager_v1) return FALSE;
+-    if (!hcursor) return FALSE;
+-    if (!get_icon_info(hcursor, &info)) return FALSE;
+-    proto_version = wp_cursor_shape_manager_v1_get_version(
+-        process_wayland.wp_cursor_shape_manager_v1);
++    if (!hcursor || !get_icon_info(hcursor, &info)) return 0;
+     shape = cursor_shape_from_info(&info, proto_version);
+ 
+     if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
+     if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
+ 
++    return shape;
++}
++
++/* Cursor objects only exist in the process that created them. */
++static BOOL is_other_process_cursor(HCURSOR hcursor)
++{
++    ICONINFO info;
++
++    if (!hcursor) return FALSE;
++    if (!NtUserGetIconInfo(hcursor, &info, NULL, NULL, NULL, 0)) return TRUE;
++    if (info.hbmColor) NtGdiDeleteObjectApp(info.hbmColor);
++    if (info.hbmMask) NtGdiDeleteObjectApp(info.hbmMask);
++    return FALSE;
++}
++
++/* shapes of cursors of other processes, as their processes reported them */
++static pthread_mutex_t other_cursors_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct { HCURSOR hcursor; UINT shape; } other_cursors[32];
++static UINT other_cursors_next;
++
++/**********************************************************************
++ *          get_other_process_cursor_shape
++ *
++ * Child windows of other processes, like embedded browsers, share the input
++ * of our windows, and we are asked to show their cursors, which we cannot
++ * read. Returns the shape their process reported for the cursor, or asks the
++ * process of the window under the pointer for it, which replies with a
++ * WM_WAYLAND_CURSOR_SHAPE message to hwnd. This must not wait for the other
++ * process: we are called while processing input, which it shares.
++ */
++static enum wp_cursor_shape_device_v1_shape get_other_process_cursor_shape(HWND hwnd, HCURSOR hcursor)
++{
++    enum wp_cursor_shape_device_v1_shape shape = 0;
++    BOOL found = FALSE;
++    HWND other;
++    DWORD pid;
++    POINT pt;
++    UINT i;
++
++    pthread_mutex_lock(&other_cursors_mutex);
++    for (i = 0; i < ARRAY_SIZE(other_cursors); i++)
++    {
++        if (other_cursors[i].hcursor != hcursor) continue;
++        shape = other_cursors[i].shape;
++        found = TRUE;
++        break;
++    }
++    pthread_mutex_unlock(&other_cursors_mutex);
++    if (found) return shape;
++
++    if (!NtUserGetCursorPos(&pt) || !(other = NtUserWindowFromPoint(pt.x, pt.y))) return 0;
++    if (!NtUserGetWindowThread(other, &pid) || pid == GetCurrentProcessId()) return 0;
++
++    TRACE("asking hwnd %p pid %04x for hcursor %p shape\n", other, (int)pid, hcursor);
++    if (!NtUserPostMessage(other, WM_WAYLAND_QUERY_CURSOR_SHAPE, (WPARAM)hcursor, (LPARAM)hwnd)) return 0;
++
++    /* ask only once, until the reply replaces it, the cursor is unknown */
++    pthread_mutex_lock(&other_cursors_mutex);
++    i = other_cursors_next++ % ARRAY_SIZE(other_cursors);
++    other_cursors[i].hcursor = hcursor;
++    other_cursors[i].shape = 0;
++    pthread_mutex_unlock(&other_cursors_mutex);
++    return 0;
++}
++
++/**********************************************************************
++ *          wayland_pointer_set_other_process_cursor_shape
++ *
++ * Stores the shape another process reported for one of its cursors, and
++ * shows it if it is still the cursor of hwnd.
++ */
++void wayland_pointer_set_other_process_cursor_shape(HWND hwnd, HCURSOR hcursor, UINT shape)
++{
++    struct wayland_win_data *data;
++    BOOL current = FALSE;
++    UINT i;
++
++    TRACE("hwnd %p hcursor %p shape %u\n", hwnd, hcursor, shape);
++
++    pthread_mutex_lock(&other_cursors_mutex);
++    for (i = 0; i < ARRAY_SIZE(other_cursors); i++)
++        if (other_cursors[i].hcursor == hcursor) break;
++    if (i == ARRAY_SIZE(other_cursors)) i = other_cursors_next++ % ARRAY_SIZE(other_cursors);
++    other_cursors[i].hcursor = hcursor;
++    other_cursors[i].shape = shape;
++    pthread_mutex_unlock(&other_cursors_mutex);
++
++    if ((data = wayland_win_data_get(hwnd)))
++    {
++        current = data->wayland_surface && data->wayland_surface->hcursor == hcursor;
++        wayland_win_data_release(data);
++    }
++    if (current) wayland_set_cursor(hwnd, hcursor, TRUE);
++}
++
++/**********************************************************************
++ *          wayland_pointer_query_cursor_shape
++ *
++ * Replies to another process asking for the shape of one of our cursors.
++ */
++void wayland_pointer_query_cursor_shape(HCURSOR hcursor, HWND reply_hwnd)
++{
++    UINT shape = wayland_pointer_get_cursor_shape(hcursor, 1);
++    TRACE("hcursor %p shape %u, replying to %p\n", hcursor, shape, reply_hwnd);
++    NtUserPostMessage(reply_hwnd, WM_WAYLAND_CURSOR_SHAPE, (WPARAM)hcursor, shape);
++}
++
++static BOOL wayland_pointer_apply_cursor_shape(enum wp_cursor_shape_device_v1_shape shape)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++
+     if (!shape) return FALSE;
+ 
+     if (!pointer->wp_cursor_shape_device_v1)
+@@ -789,6 +899,15 @@ static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
+     return TRUE;
+ }
+ 
++static BOOL wayland_pointer_set_cursor_shape(HCURSOR hcursor)
++{
++    uint32_t proto_version;
++
++    if (!process_wayland.wp_cursor_shape_manager_v1) return FALSE;
++    proto_version = wp_cursor_shape_manager_v1_get_version(process_wayland.wp_cursor_shape_manager_v1);
++    return wayland_pointer_apply_cursor_shape(wayland_pointer_get_cursor_shape(hcursor, proto_version));
++}
++
+ static void wayland_pointer_clear_cursor_shape(void)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
+@@ -807,6 +926,8 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
+     struct wayland_win_data *data;
+     double scale;
+     BOOL reapply_clip = FALSE;
++    enum wp_cursor_shape_device_v1_shape other_shape = 0;
++    BOOL other_process = FALSE;
+ 
+     if ((data = wayland_win_data_get(hwnd)))
+     {
+@@ -826,8 +947,22 @@ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor)
+         scale = 1.0;
+     }
+ 
++    if (use_hcursor && wayland_pointer_get_focused_hwnd() == hwnd && (other_process = is_other_process_cursor(hcursor)))
++    {
++        /* Show the default cursor rather than none until its shape is known. */
++        if (!(other_shape = get_other_process_cursor_shape(hwnd, hcursor)))
++            other_shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
++    }
++
+     pthread_mutex_lock(&pointer->mutex);
+-    if (pointer->focused_hwnd == hwnd)
++    if (pointer->focused_hwnd == hwnd && other_process)
++    {
++        /* Without the cursor shape protocol, keep the current cursor. */
++        if (process_wayland.wp_cursor_shape_manager_v1 && wayland_pointer_apply_cursor_shape(other_shape))
++            wayland_pointer_clear_cursor_surface();
++        wl_display_flush(process_wayland.wl_display);
++    }
++    else if (pointer->focused_hwnd == hwnd)
+     {
+         if ((!use_hcursor && pointer->wp_cursor_shape_device_v1) ||
+             (use_hcursor && hcursor && wayland_pointer_set_cursor_shape(hcursor)))
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index d2c17925..3b3a23d6 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -73,6 +73,8 @@ enum wayland_window_message
+     WM_WAYLAND_CONFIGURE,
+     WM_WAYLAND_SET_FOREGROUND,
+     WM_WAYLAND_REAPPLY_CLIP,
++    WM_WAYLAND_QUERY_CURSOR_SHAPE,
++    WM_WAYLAND_CURSOR_SHAPE,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -490,6 +492,9 @@ LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+ void WAYLAND_DestroyWindow(HWND hwnd);
+ BOOL WAYLAND_SetIMECompositionRect(HWND hwnd, RECT rect);
+ void WAYLAND_SetCursor(HWND hwnd, HCURSOR hcursor);
++UINT wayland_pointer_get_cursor_shape(HCURSOR hcursor, UINT proto_version);
++void wayland_pointer_query_cursor_shape(HCURSOR hcursor, HWND reply_hwnd);
++void wayland_pointer_set_other_process_cursor_shape(HWND hwnd, HCURSOR hcursor, UINT shape);
+ BOOL WAYLAND_SetCursorPos(INT x, INT y);
+ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWORD flags);
+ void WAYLAND_SetWindowIcons(HWND hwnd, HICON icon, const ICONINFO *ii, HICON icon_small, const ICONINFO *ii_small);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 0dcc1ee7..40bdf63d 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -688,6 +688,12 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_REAPPLY_CLIP:
+         if (hwnd == NtUserGetForegroundWindow()) reapply_cursor_clipping();
+         return 0;
++    case WM_WAYLAND_QUERY_CURSOR_SHAPE:
++        wayland_pointer_query_cursor_shape((HCURSOR)wp, (HWND)lp);
++        return 0;
++    case WM_WAYLAND_CURSOR_SHAPE:
++        wayland_pointer_set_other_process_cursor_shape(hwnd, (HCURSOR)wp, lp);
++        return 0;
+     default:
+         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
+         return 0;

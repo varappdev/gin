@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Fri, 4 Dec 2026 22:06:28 +0000
+Subject: [PATCH 2/3] winewayland: Stack client subsurfaces in window paint
+ order.
+
+Every client surface update placed its subsurface right above the window
+surface, below all its siblings, so the last updated client surface was
+shown under all the others. A child window presenting at a lower rate
+than a sibling or an ancestor window, like an embedded browser next to
+a game view, was then hidden by it after its first frame.
+
+Keep a list of the client surfaces attached to each window surface and,
+when one is attached or moved, stack all of them in the order the
+windows are painted in: descendants above their ancestors, and siblings
+following the z-order.
+
+Place owned popup subsurfaces, such as menus, above the topmost of these
+client surfaces rather than only above the owner's own one, so that they
+are not covered by the client surfaces of its child windows.
+---
+ dlls/winewayland.drv/wayland_surface.c | 113 +++++++++++++++++++++++--
+ dlls/winewayland.drv/waylanddrv.h      |   2 +
+ 2 files changed, 109 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 9a6ceadc..2571167c 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -357,6 +357,7 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
+     TRACE("surface=%p\n", surface);
+ 
+     surface->hwnd = hwnd;
++    list_init(&surface->client_surfaces);
+     surface->wl_surface = wl_compositor_create_surface(process_wayland.wl_compositor);
+     if (!surface->wl_surface)
+     {
+@@ -424,6 +425,15 @@ void wayland_surface_destroy(struct wayland_surface *surface)
+ 
+     wayland_surface_clear_role(surface);
+ 
++    /* The subsurfaces of attached client surfaces lose their parent. */
++    while (!list_empty(&surface->client_surfaces))
++    {
++        struct wayland_client_surface *client =
++            LIST_ENTRY(list_head(&surface->client_surfaces), struct wayland_client_surface, entry);
++        list_remove(&client->entry);
++        list_init(&client->entry);
++    }
++
+     if (surface->wp_alpha_modifier_surface_v1)
+     {
+         wp_alpha_modifier_surface_v1_destroy(surface->wp_alpha_modifier_surface_v1);
+@@ -890,6 +900,82 @@ static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
+         wp_viewport_set_destination(surface->wp_viewport, -1, -1);
+ }
+ 
++/* Returns whether window a is painted below window b, both being descendants of toplevel. */
++static BOOL is_window_painted_below(HWND a, HWND b, HWND toplevel)
++{
++    HWND chain_a[64], chain_b[64], hwnd;
++    int count_a = 0, count_b = 0;
++
++    for (hwnd = a; hwnd && count_a < ARRAY_SIZE(chain_a); hwnd = NtUserGetAncestor(hwnd, GA_PARENT))
++        if ((chain_a[count_a++] = hwnd) == toplevel) break;
++    for (hwnd = b; hwnd && count_b < ARRAY_SIZE(chain_b); hwnd = NtUserGetAncestor(hwnd, GA_PARENT))
++        if ((chain_b[count_b++] = hwnd) == toplevel) break;
++
++    /* skip the common ancestors */
++    while (count_a && count_b && chain_a[count_a - 1] == chain_b[count_b - 1])
++    {
++        count_a--;
++        count_b--;
++    }
++
++    /* a window is painted below its descendants */
++    if (!count_a) return TRUE;
++    if (!count_b) return FALSE;
++
++    /* siblings are painted from the bottom of the z-order */
++    for (hwnd = chain_a[count_a - 1]; hwnd; hwnd = NtUserGetWindowRelative(hwnd, GW_HWNDNEXT))
++        if (hwnd == chain_b[count_b - 1]) return FALSE;
++    return TRUE;
++}
++
++/**********************************************************************
++ *          wayland_surface_sort_clients
++ *
++ * Sorts the attached client surfaces that have a subsurface in the order
++ * their windows are painted in, bottom first.
++ */
++static UINT wayland_surface_sort_clients(struct wayland_surface *surface,
++                                         struct wayland_client_surface **sorted, UINT size)
++{
++    struct wayland_client_surface *client;
++    UINT count = 0, i, j;
++
++    LIST_FOR_EACH_ENTRY(client, &surface->client_surfaces, struct wayland_client_surface, entry)
++    {
++        if (!client->wl_subsurface) continue;
++        if (count == size) break;
++
++        /* insertion sort, there are only a few client surfaces */
++        for (i = count; i > 0; i--)
++            if (is_window_painted_below(sorted[i - 1]->client.hwnd, client->client.hwnd, surface->hwnd)) break;
++        for (j = count++; j > i; j--) sorted[j] = sorted[j - 1];
++        sorted[i] = client;
++    }
++
++    return count;
++}
++
++/**********************************************************************
++ *          wayland_surface_restack_clients
++ *
++ * Stacks the subsurfaces of the attached client surfaces in the order their
++ * windows are painted in, so that they are not covered by client surfaces of
++ * their ancestors or of lower sibling windows.
++ */
++static void wayland_surface_restack_clients(struct wayland_surface *surface)
++{
++    struct wayland_client_surface *sorted[64];
++    struct wl_surface *below = surface->wl_surface;
++    UINT count = wayland_surface_sort_clients(surface, sorted, ARRAY_SIZE(sorted)), i;
++
++    for (i = 0; i < count; i++)
++    {
++        TRACE("hwnd=%p client %u hwnd %p\n", surface->hwnd, i, sorted[i]->client.hwnd);
++        wl_subsurface_place_above(sorted[i]->wl_subsurface, below);
++        below = sorted[i]->wl_surface;
++    }
++}
++
+ /**********************************************************************
+  *          wayland_surface_reconfigure_client
+  *
+@@ -907,10 +993,7 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
+     TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
+ 
+     if (client->wl_subsurface)
+-    {
+         wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
+-        wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
+-    }
+ 
+     if (rect.left != rect.right && rect.top != rect.bottom)
+         wp_viewport_set_destination(client->wp_viewport, rect.right - rect.left, rect.bottom - rect.top);
+@@ -970,8 +1053,10 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
+  */
+ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surface)
+ {
++    struct wayland_client_surface *sorted[64];
+     struct wayland_win_data *owner_data;
+     struct wayland_surface *owner_surface;
++    UINT count;
+ 
+     if (!surface->processing.serial || !surface->processing.processed) return;
+     if (!(owner_data = wayland_win_data_get(surface->owner_hwnd))) return;
+@@ -986,8 +1071,9 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+         TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
+ 
+         wl_subsurface_set_position(surface->wl_subsurface, rect.left, rect.top);
+-        if (owner_data->client_surface && owner_data->client_surface->wl_subsurface)
+-            wl_subsurface_place_above(surface->wl_subsurface, owner_data->client_surface->wl_surface);
++        /* stay above the client surfaces of the owner and of its children */
++        if ((count = wayland_surface_sort_clients(owner_surface, sorted, ARRAY_SIZE(sorted))))
++            wl_subsurface_place_above(surface->wl_subsurface, sorted[count - 1]->wl_surface);
+         else
+             wl_subsurface_place_above(surface->wl_subsurface, owner_surface->wl_surface);
+         wl_surface_commit(owner_surface->wl_surface);
+@@ -1366,6 +1452,8 @@ static void wayland_client_surface_destroy(struct client_surface *client)
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
++    wayland_client_surface_attach(surface, NULL, NULL);
++
+     if (surface->color_management)
+         wp_color_management_surface_v1_destroy(surface->color_management);
+     if (surface->wp_viewport)
+@@ -1497,6 +1585,7 @@ struct client_surface *WAYLAND_CreateClientSurface(HWND hwnd, int pixel_format,
+     struct wl_region *empty_region;
+ 
+     if (!(client = client_surface_create(&wayland_client_surface_funcs, hwnd, pixel_format, raw))) return NULL;
++    list_init(&client->entry);
+ 
+     client->wl_surface =
+         wl_compositor_create_surface(process_wayland.wl_compositor);
+@@ -1537,9 +1626,16 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+ {
+     struct wayland_win_data *toplevel_data;
+     struct wayland_surface *surface;
++    BOOL restack;
+ 
+     if (!toplevel)
+     {
++        /* the toplevel lock protects its client surfaces list */
++        toplevel_data = client->toplevel ? wayland_win_data_get(client->toplevel) : NULL;
++        list_remove(&client->entry);
++        list_init(&client->entry);
++        if (toplevel_data) wayland_win_data_release(toplevel_data);
++
+         if (client->wl_subsurface)
+         {
+             wl_subsurface_destroy(client->wl_subsurface);
+@@ -1556,7 +1652,8 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+         return wayland_client_surface_attach(client, NULL, NULL);
+     }
+ 
+-    if (client->toplevel != toplevel)
++    /* the client surface is detached from a destroyed window surface */
++    if (client->toplevel != toplevel || list_empty(&client->entry))
+     {
+         wayland_client_surface_attach(client, NULL, NULL);
+ 
+@@ -1570,9 +1667,13 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+         wl_subsurface_set_desync(client->wl_subsurface);
+ 
+         client->toplevel = toplevel;
++        list_add_tail(&surface->client_surfaces, &client->entry);
++        restack = TRUE;
+     }
++    else restack = !EqualRect(&client->rect, rect);
+ 
+     wayland_surface_reconfigure_client(surface, client, rect);
++    if (restack) wayland_surface_restack_clients(surface);
+     /* Commit to apply subsurface positioning. */
+     wl_surface_commit(surface->wl_surface);
+ 
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 7a934039..d2c17925 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -272,6 +272,7 @@ struct wayland_client_surface
+     struct wl_subsurface *wl_subsurface;
+     struct wp_viewport *wp_viewport;
+     struct wp_color_management_surface_v1 *color_management;
++    struct list entry; /* entry in the toplevel wayland_surface client_surfaces */
+ };
+ 
+ extern struct wayland_client_surface *impl_from_client_surface(struct client_surface *client);
+@@ -324,6 +325,7 @@ struct wayland_surface
+     struct wayland_window_config window;
+     int content_width, content_height;
+     HCURSOR hcursor;
++    struct list client_surfaces; /* attached wayland_client_surface, protected by the win_data lock */
+ };
+ 
+ /**********************************************************************

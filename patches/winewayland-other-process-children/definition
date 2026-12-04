@@ -1,0 +1,7 @@
+Title: Show child windows that other processes render into, such as WebView2, correctly on the Wayland driver
+Fixes: Roblox Studio: the Toolbox's Creator Store (WebView2) stops updating after its first frame until the window is resized
+Fixes: Roblox Studio: the mouse cursor disappears over the Creator Store (WebView2)
+Depends: win32u-vulkan-remote-present
+Depends: win32u-detach-unused-client-surfaces
+Depends: winewayland-dialog-parent
+Depends: winewayland-mouselook
