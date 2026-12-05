@@ -10,18 +10,29 @@ application window. Drivers which cannot show a surface outside of its
 toplevel process, such as the Wayland driver, now return
 VK_WINE_ERROR_PRESENT_REMOTE from vulkan_surface_create.
 
-Use a headless host surface for these, so that the host swapchain never
-waits on a compositor, and copy every presented image to a D3DKMT
-swapchain created in the toplevel process, the same way OpenGL
-framebuffer surfaces are presented to windows of other processes. The
-toplevel process then shows it on the window client surface.
+For these, win32u implements the surface and swapchain itself, without a
+host surface: it creates the swapchain images, signals acquires by
+importing already signaled sync files, and copies every presented image
+to a D3DKMT swapchain created in the toplevel process, the same way
+OpenGL framebuffer surfaces are presented to windows of other processes.
+The toplevel process then shows it on the window client surface.
+
+A headless host surface would avoid this, but not every host driver
+supports VK_EXT_headless_surface, NVIDIA's for instance, and the loader
+still offers it when another driver does, so every surface query then
+fails with VK_ERROR_EXTENSION_NOT_PRESENT.
+
+The surface and swapchain functions which used the host surface or
+swapchain directly now go through win32u.
 ---
- dlls/win32u/vulkan.c         | 462 ++++++++++++++++++++++++++++++++++-
- include/wine/vulkan_driver.h |   8 +-
- 2 files changed, 460 insertions(+), 10 deletions(-)
+ dlls/win32u/vulkan.c            | 1086 +++++++++++++++++++++++++++++--
+ dlls/winevulkan/make_vulkan     |    8 +
+ dlls/winevulkan/vulkan_thunks.c |   57 +-
+ include/wine/vulkan_driver.h    |   16 +-
+ 4 files changed, 1082 insertions(+), 85 deletions(-)
 
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index a71436c..f0aae03 100644
+index a71436c625e..65468e67744 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -140,8 +140,9 @@ static inline struct device_memory *device_memory_from_handle( VkDeviceMemory ha
@@ -35,7 +46,7 @@ index a71436c..f0aae03 100644
  };
  
  static struct surface *surface_from_handle( VkSurfaceKHR handle )
-@@ -150,11 +151,34 @@ static struct surface *surface_from_handle( VkSurfaceKHR handle )
+@@ -150,11 +151,37 @@ static struct surface *surface_from_handle( VkSurfaceKHR handle )
      return CONTAINING_RECORD( obj, struct surface, obj );
  }
  
@@ -56,7 +67,10 @@ index a71436c..f0aae03 100644
 +    VkFormat format;
 +    VkExtent2D image_extents;
 +    VkImage *images;
++    VkDeviceMemory *memories;       /* backing the images, which win32u creates as there is no host swapchain */
++    BOOL *acquired_images;          /* images held by the client */
 +    uint32_t image_count;
++    uint32_t next_image;
 +    D3DKMT_HANDLE remote;
 +    SIZE remote_size;
 +    struct remote_image remote_images[3];
@@ -70,17 +84,7 @@ index a71436c..f0aae03 100644
  };
  
  static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
-@@ -436,6 +460,9 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
-     }
- 
-     driver_funcs->p_map_instance_extensions( &instance->obj.extensions );
-+    /* for surfaces the driver cannot present to, see VK_WINE_ERROR_PRESENT_REMOTE */
-+    if (instance->obj.extensions.has_VK_KHR_win32_surface && vulkan_funcs.host_extensions.has_VK_EXT_headless_surface)
-+        instance->obj.extensions.has_VK_EXT_headless_surface = 1;
-     instance->obj.extensions.has_VK_KHR_win32_surface = 0;
- 
-     if (instance->obj.extensions.has_VK_EXT_debug_utils || instance->obj.extensions.has_VK_EXT_debug_report)
-@@ -695,6 +722,11 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
+@@ -695,6 +722,20 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
      device->extensions.has_VK_KHR_image_format_list = physical_device->extensions.has_VK_KHR_image_format_list;
      device->extensions.has_VK_EXT_physical_device_drm = physical_device->extensions.has_VK_EXT_physical_device_drm;
  
@@ -88,11 +92,20 @@ index a71436c..f0aae03 100644
 +    if (device->extensions.has_VK_KHR_swapchain && device->extensions.has_VK_EXT_external_memory_dma_buf &&
 +        device->extensions.has_VK_EXT_image_drm_format_modifier && physical_device->extensions.has_VK_KHR_external_memory_fd)
 +        device->extensions.has_VK_KHR_external_memory_fd = 1;
++    /* For signaling the images acquired from remote swapchains, which have no host swapchain. */
++    if (device->extensions.has_VK_KHR_swapchain && physical_device->extensions.has_VK_KHR_external_semaphore_fd &&
++        physical_device->extensions.has_VK_KHR_external_fence_fd)
++    {
++        device->extensions.has_VK_KHR_external_semaphore = 1;
++        device->extensions.has_VK_KHR_external_semaphore_fd = 1;
++        device->extensions.has_VK_KHR_external_fence = 1;
++        device->extensions.has_VK_KHR_external_fence_fd = 1;
++    }
 +
      if (physical_device->map_placed_align)
      {
          VkPhysicalDeviceMapMemoryPlacedFeaturesEXT *map_placed_features;
-@@ -1585,11 +1617,20 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+@@ -1585,11 +1626,18 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
      }
  
      if (!(surface->client = get_unused_client_surface( surface->hwnd, 0, FALSE ))) res = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -101,25 +114,33 @@ index a71436c..f0aae03 100644
      {
 -        res = driver_funcs->p_vulkan_surface_create( surface->client, instance, &host_surface );
 -        use_window_client_surface( surface->client, !res );
-+        VkHeadlessSurfaceCreateInfoEXT headless_info = {.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
-+
-+        /* the swapchain images will be copied to a remote swapchain on present, use a headless host surface */
++        /* the swapchain images are copied to a remote swapchain on present, and win32u implements the surface
++         * and swapchain itself, so that it works with host drivers which lack VK_EXT_headless_surface */
 +        client_surface_release( surface->client );
 +        surface->client = NULL;
-+
-+        if (!instance->extensions.has_VK_EXT_headless_surface) res = VK_ERROR_INITIALIZATION_FAILED;
-+        else res = instance->p_vkCreateHeadlessSurfaceEXT( instance->host.instance, &headless_info, NULL, &host_surface );
-+        if (!res) surface->remote = TRUE;
-+        TRACE( "Using remote presentation for window %p, res %d\n", surface->hwnd, res );
++        surface->remote = TRUE;
++        host_surface = VK_NULL_HANDLE;
++        res = VK_SUCCESS;
++        TRACE( "Using remote presentation for window %p\n", surface->hwnd );
      }
 +    else use_window_client_surface( surface->client, !res );
      if (res)
      {
          if (surface->client) client_surface_release( surface->client );
-@@ -1621,8 +1662,11 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
+@@ -1601,7 +1649,7 @@ static VkResult win32u_vkCreateWin32SurfaceKHR( VkInstance client_instance, cons
+ 
+     vulkan_object_init( &surface->obj.obj, host_surface );
+     surface->obj.instance = instance;
+-    instance->p_insert_object( instance, &surface->obj.obj );
++    if (host_surface) instance->p_insert_object( instance, &surface->obj.obj );
+ 
+     if (dummy) NtUserDestroyWindow( dummy );
+ 
+@@ -1620,11 +1668,17 @@ static void win32u_vkDestroySurfaceKHR( VkInstance client_instance, VkSurfaceKHR
+     TRACE( "instance %p, handle 0x%s, allocator %p\n", instance, wine_dbgstr_longlong( client_surface ), allocator );
      if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
  
-     instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
+-    instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
 -    use_window_client_surface( surface->client, FALSE );
 -    client_surface_release( surface->client );
 +    if (surface->client)
@@ -128,9 +149,284 @@ index a71436c..f0aae03 100644
 +        client_surface_release( surface->client );
 +    }
  
-     instance->p_remove_object( instance, &surface->obj.obj );
+-    instance->p_remove_object( instance, &surface->obj.obj );
++    if (surface->obj.host.surface)
++    {
++        instance->p_vkDestroySurfaceKHR( instance->host.instance, surface->obj.host.surface, NULL /* allocator */ );
++        instance->p_remove_object( instance, &surface->obj.obj );
++    }
  
-@@ -1906,6 +1950,357 @@ static BOOL is_color_space_supported( struct vulkan_physical_device *physical_de
+     free( surface );
+ }
+@@ -1669,6 +1723,124 @@ static void adjust_surface_capabilities( struct vulkan_instance *instance, struc
+     capabilities->currentExtent.height = client_rect.bottom - client_rect.top;
+ }
+ 
++/* Remote surfaces have no host surface, see VK_WINE_ERROR_PRESENT_REMOTE. Their swapchain images are
++ * blitted to the remote swapchain, report what that supports. */
++static const VkPresentModeKHR remote_present_modes[] =
++{
++    VK_PRESENT_MODE_FIFO_KHR,
++    VK_PRESENT_MODE_MAILBOX_KHR,
++    VK_PRESENT_MODE_IMMEDIATE_KHR,
++};
++
++static const VkFormat remote_formats[] =
++{
++    VK_FORMAT_B8G8R8A8_UNORM,
++    VK_FORMAT_B8G8R8A8_SRGB,
++    VK_FORMAT_R8G8B8A8_UNORM,
++    VK_FORMAT_R8G8B8A8_SRGB,
++};
++
++static VkResult fill_array( uint32_t *count, void *dst, const void *src, uint32_t src_count, size_t size )
++{
++    if (!dst)
++    {
++        *count = src_count;
++        return VK_SUCCESS;
++    }
++    if (*count > src_count) *count = src_count;
++    memcpy( dst, src, *count * size );
++    return *count < src_count ? VK_INCOMPLETE : VK_SUCCESS;
++}
++
++static void get_remote_surface_capabilities( struct vulkan_physical_device *physical_device, struct surface *surface,
++                                             VkSurfaceCapabilitiesKHR *capabilities )
++{
++    memset( capabilities, 0, sizeof(*capabilities) );
++    capabilities->minImageCount = 2;
++    capabilities->maxImageArrayLayers = 1;
++    capabilities->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    capabilities->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    capabilities->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++    capabilities->supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++    adjust_surface_capabilities( physical_device->instance, surface, capabilities );
++}
++
++static void get_remote_surface_capabilities2( struct vulkan_physical_device *physical_device, struct surface *surface,
++                                              VkSurfaceCapabilities2KHR *capabilities )
++{
++    VkSurfaceCapabilitiesKHR *caps = &capabilities->surfaceCapabilities;
++
++    get_remote_surface_capabilities( physical_device, surface, caps );
++
++    /* presentation completes in vkQueuePresentKHR, there is no timing or present wait support */
++    for (VkBaseOutStructure *ext = capabilities->pNext; ext; ext = ext->pNext)
++    {
++        switch (ext->sType)
++        {
++        case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR:
++            ((VkSurfaceCapabilitiesPresentId2KHR *)ext)->presentId2Supported = VK_FALSE;
++            break;
++        case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR:
++            ((VkSurfaceCapabilitiesPresentWait2KHR *)ext)->presentWait2Supported = VK_FALSE;
++            break;
++        case VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT:
++        {
++            VkPresentTimingSurfaceCapabilitiesEXT *timing = (VkPresentTimingSurfaceCapabilitiesEXT *)ext;
++            timing->presentTimingSupported = VK_FALSE;
++            timing->presentAtAbsoluteTimeSupported = VK_FALSE;
++            timing->presentAtRelativeTimeSupported = VK_FALSE;
++            timing->presentStageQueries = 0;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR:
++        {
++            VkSurfacePresentScalingCapabilitiesKHR *scaling = (VkSurfacePresentScalingCapabilitiesKHR *)ext;
++            scaling->supportedPresentScaling = 0;
++            scaling->supportedPresentGravityX = 0;
++            scaling->supportedPresentGravityY = 0;
++            scaling->minScaledImageExtent = caps->minImageExtent;
++            scaling->maxScaledImageExtent = caps->maxImageExtent;
++            break;
++        }
++        case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR:
++        {
++            VkSurfacePresentModeCompatibilityKHR *compat = (VkSurfacePresentModeCompatibilityKHR *)ext;
++            fill_array( &compat->presentModeCount, compat->pPresentModes, remote_present_modes,
++                        ARRAY_SIZE(remote_present_modes), sizeof(*remote_present_modes) );
++            break;
++        }
++        case VK_STRUCTURE_TYPE_LATENCY_SURFACE_CAPABILITIES_NV:
++            ((VkLatencySurfaceCapabilitiesNV *)ext)->presentModeCount = 0;
++            break;
++        default:
++            FIXME( "Unsupported remote surface capabilities %#x\n", ext->sType );
++            break;
++        }
++    }
++}
++
++static uint32_t get_remote_surface_formats( struct vulkan_physical_device *physical_device, VkSurfaceFormatKHR *formats )
++{
++    static const VkFormatFeatureFlags features = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
++    struct vulkan_instance *instance = physical_device->instance;
++    uint32_t count = 0;
++
++    for (uint32_t i = 0; i < ARRAY_SIZE(remote_formats); i++)
++    {
++        VkFormatProperties properties;
++
++        instance->p_vkGetPhysicalDeviceFormatProperties( physical_device->host.physical_device, remote_formats[i], &properties );
++        if ((properties.optimalTilingFeatures & features) != features) continue;
++        formats[count].format = remote_formats[i];
++        formats[count].colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++        count++;
++    }
++
++    return count;
++}
++
+ static VkResult win32u_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( VkPhysicalDevice client_physical_device, VkSurfaceKHR client_surface,
+                                                                   VkSurfaceCapabilitiesKHR *capabilities )
+ {
+@@ -1678,6 +1850,11 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( VkPhysicalDevi
+     VkResult res;
+ 
+     if (!NtUserIsWindow( surface->hwnd )) return VK_ERROR_SURFACE_LOST_KHR;
++    if (surface->remote)
++    {
++        get_remote_surface_capabilities( physical_device, surface, capabilities );
++        return VK_SUCCESS;
++    }
+     res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device,
+                                                        surface->obj.host.surface, capabilities );
+     if (!res) adjust_surface_capabilities( instance, surface, capabilities );
+@@ -1693,6 +1870,13 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceCapabilities2KHR( VkPhysicalDev
+     struct vulkan_instance *instance = physical_device->instance;
+     VkResult res;
+ 
++    if (surface->remote)
++    {
++        if (!NtUserIsWindow( surface->hwnd )) return VK_ERROR_SURFACE_LOST_KHR;
++        get_remote_surface_capabilities2( physical_device, surface, capabilities );
++        return VK_SUCCESS;
++    }
++
+     if (!instance->p_vkGetPhysicalDeviceSurfaceCapabilities2KHR)
+     {
+         /* Until the loader version exporting this function is common, emulate it using the older non-2 version. */
+@@ -1725,6 +1909,19 @@ static VkResult win32u_vkGetPhysicalDevicePresentRectanglesKHR( VkPhysicalDevice
+         return VK_SUCCESS;
+     }
+ 
++    if (surface->remote)
++    {
++        VkRect2D rect = {0};
++        RECT client_rect;
++
++        if (get_surface_rect( surface->hwnd, &client_rect, FALSE ))
++        {
++            rect.extent.width = client_rect.right;
++            rect.extent.height = client_rect.bottom;
++        }
++        return fill_array( rect_count, rects, &rect, 1, sizeof(rect) );
++    }
++
+     return instance->p_vkGetPhysicalDevicePresentRectanglesKHR( physical_device->host.physical_device,
+                                                                    surface->obj.host.surface, rect_count, rects );
+ }
+@@ -1827,6 +2024,13 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( VkPhysicalDevice cl
+     struct surface *surface = surface_from_handle( client_surface );
+     struct vulkan_instance *instance = physical_device->instance;
+ 
++    if (surface->remote)
++    {
++        VkSurfaceFormatKHR remote[ARRAY_SIZE(remote_formats)];
++        uint32_t count = get_remote_surface_formats( physical_device, remote );
++        return fill_array( format_count, formats, remote, count, sizeof(*remote) );
++    }
++
+     return instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
+                                                                 surface->obj.host.surface, format_count, formats );
+ }
+@@ -1840,6 +2044,21 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormats2KHR( VkPhysicalDevice c
+     struct vulkan_instance *instance = physical_device->instance;
+     VkResult res;
+ 
++    if (surface->remote)
++    {
++        VkSurfaceFormatKHR remote[ARRAY_SIZE(remote_formats)];
++        uint32_t count = get_remote_surface_formats( physical_device, remote );
++
++        if (!formats)
++        {
++            *format_count = count;
++            return VK_SUCCESS;
++        }
++        if (*format_count > count) *format_count = count;
++        for (uint32_t i = 0; i < *format_count; i++) formats[i].surfaceFormat = remote[i];
++        return *format_count < count ? VK_INCOMPLETE : VK_SUCCESS;
++    }
++
+     if (!instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR)
+     {
+         VkSurfaceFormatKHR *surface_formats;
+@@ -1865,6 +2084,60 @@ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormats2KHR( VkPhysicalDevice c
+                                                                  &surface_info_host, format_count, formats );
+ }
+ 
++static VkResult win32u_vkGetPhysicalDeviceSurfaceSupportKHR( VkPhysicalDevice client_physical_device, uint32_t queue_family,
++                                                             VkSurfaceKHR client_surface, VkBool32 *supported )
++{
++    struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
++    struct surface *surface = surface_from_handle( client_surface );
++    struct vulkan_instance *instance = physical_device->instance;
++
++    if (surface->remote)
++    {
++        VkQueueFamilyProperties *properties;
++        uint32_t count = 0;
++
++        /* the copy to the remote swapchain is a blit, which needs a graphics queue */
++        instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical_device->host.physical_device, &count, NULL );
++        if (!(properties = calloc( count, sizeof(*properties) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        instance->p_vkGetPhysicalDeviceQueueFamilyProperties( physical_device->host.physical_device, &count, properties );
++        *supported = queue_family < count && (properties[queue_family].queueFlags & VK_QUEUE_GRAPHICS_BIT);
++        free( properties );
++        return VK_SUCCESS;
++    }
++
++    return instance->p_vkGetPhysicalDeviceSurfaceSupportKHR( physical_device->host.physical_device, queue_family,
++                                                             surface->obj.host.surface, supported );
++}
++
++static VkResult win32u_vkGetPhysicalDeviceSurfacePresentModesKHR( VkPhysicalDevice client_physical_device, VkSurfaceKHR client_surface,
++                                                                  uint32_t *mode_count, VkPresentModeKHR *modes )
++{
++    struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
++    struct surface *surface = client_surface ? surface_from_handle( client_surface ) : NULL;
++    struct vulkan_instance *instance = physical_device->instance;
++
++    if (surface && surface->remote)
++        return fill_array( mode_count, modes, remote_present_modes, ARRAY_SIZE(remote_present_modes), sizeof(*modes) );
++
++    return instance->p_vkGetPhysicalDeviceSurfacePresentModesKHR( physical_device->host.physical_device,
++                                                                  surface ? surface->obj.host.surface : 0, mode_count, modes );
++}
++
++static VkResult win32u_vkGetDeviceGroupSurfacePresentModesKHR( VkDevice client_device, VkSurfaceKHR client_surface,
++                                                               VkDeviceGroupPresentModeFlagsKHR *modes )
++{
++    struct vulkan_device *device = vulkan_device_from_handle( client_device );
++    struct surface *surface = surface_from_handle( client_surface );
++
++    if (surface->remote)
++    {
++        *modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
++        return VK_SUCCESS;
++    }
++
++    return device->p_vkGetDeviceGroupSurfacePresentModesKHR( device->host.device, surface->obj.host.surface, modes );
++}
++
+ static VkBool32 win32u_vkGetPhysicalDeviceWin32PresentationSupportKHR( VkPhysicalDevice client_physical_device, uint32_t queue )
+ {
+     struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
+@@ -1906,6 +2179,514 @@ static BOOL is_color_space_supported( struct vulkan_physical_device *physical_de
      return i < format_count;
  }
  
@@ -402,7 +698,7 @@ index a71436c..f0aae03 100644
 +                                    0, 0, NULL, 0, NULL, ARRAY_SIZE(barriers), barriers );
 +}
 +
-+/* copy a presented image to the remote swapchain, waiting for the given semaphores and signaling *signal */
++/* copy a presented image to the remote swapchain, waiting for the given semaphores and signaling *signal if not NULL */
 +static VkResult remote_swapchain_copy( struct vulkan_queue *queue, struct swapchain *swapchain, uint32_t image_index,
 +                                       uint32_t wait_count, const VkSemaphore *waits, VkSemaphore *signal )
 +{
@@ -455,14 +751,14 @@ index a71436c..f0aae03 100644
 +    submit.pWaitDstStageMask = stages;
 +    submit.commandBufferCount = 1;
 +    submit.pCommandBuffers = &swapchain->command_buffer;
-+    submit.signalSemaphoreCount = 1;
++    submit.signalSemaphoreCount = signal ? 1 : 0;
 +    submit.pSignalSemaphores = &swapchain->semaphore;
 +
 +    device->p_vkResetFences( device->host.device, 1, &swapchain->fence );
 +    if (!(res = device->p_vkQueueSubmit( queue->host.queue, 1, &submit, swapchain->fence )))
 +    {
 +        swapchain->pending = TRUE;
-+        *signal = swapchain->semaphore;
++        if (signal) *signal = swapchain->semaphore;
 +    }
 +    else if (swapchain->acquired != -1)
 +    {
@@ -485,10 +781,177 @@ index a71436c..f0aae03 100644
 +    swapchain->acquired = -1;
 +}
 +
++static void remote_swapchain_destroy_images( struct vulkan_device *device, struct swapchain *swapchain )
++{
++    for (uint32_t i = 0; i < swapchain->image_count; i++)
++    {
++        if (swapchain->images[i]) device->p_vkDestroyImage( device->host.device, swapchain->images[i], NULL );
++        if (swapchain->memories[i]) device->p_vkFreeMemory( device->host.device, swapchain->memories[i], NULL );
++    }
++    free( swapchain->images );
++    free( swapchain->memories );
++    free( swapchain->acquired_images );
++    swapchain->images = NULL;
++    swapchain->memories = NULL;
++    swapchain->acquired_images = NULL;
++    swapchain->image_count = 0;
++}
++
++/* create the images of a remote swapchain, which has no host swapchain */
++static VkResult remote_swapchain_create_images( struct vulkan_device *device, struct swapchain *swapchain,
++                                                const VkSwapchainCreateInfoKHR *info )
++{
++    const VkImageFormatListCreateInfo *format_list = find_next_struct( info->pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO );
++    struct vulkan_physical_device *physical_device = device->physical_device;
++    struct vulkan_instance *instance = physical_device->instance;
++    VkImageCreateInfo create_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = info->imageFormat,
++        .extent = {info->imageExtent.width, info->imageExtent.height, 1},
++        .mipLevels = 1,
++        .arrayLayers = info->imageArrayLayers,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = info->imageUsage,
++        .sharingMode = info->imageSharingMode,
++        .queueFamilyIndexCount = info->queueFamilyIndexCount,
++        .pQueueFamilyIndices = info->pQueueFamilyIndices,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++    };
++    VkMemoryAllocateInfo alloc_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    VkPhysicalDeviceMemoryProperties memory_properties;
++    VkImageFormatListCreateInfo format_list_host;
++    VkDevice host_device = device->host.device;
++    VkResult res;
++
++    if (!device->extensions.has_VK_KHR_external_semaphore_fd || !device->extensions.has_VK_KHR_external_fence_fd)
++    {
++        ERR( "Remote presentation needs VK_KHR_external_semaphore_fd and VK_KHR_external_fence_fd\n" );
++        return VK_ERROR_INITIALIZATION_FAILED;
++    }
++
++    if (info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
++    {
++        create_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
++        if (format_list)
++        {
++            format_list_host = *format_list;
++            format_list_host.pNext = NULL;
++            create_info.pNext = &format_list_host;
++        }
++    }
++    if (info->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) create_info.flags |= VK_IMAGE_CREATE_PROTECTED_BIT;
++    if (info->flags & ~(VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR | VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR))
++        FIXME( "Ignoring swapchain flags %#x\n", info->flags );
++
++    swapchain->image_count = max( info->minImageCount, 2 );
++    swapchain->images = calloc( swapchain->image_count, sizeof(*swapchain->images) );
++    swapchain->memories = calloc( swapchain->image_count, sizeof(*swapchain->memories) );
++    swapchain->acquired_images = calloc( swapchain->image_count, sizeof(*swapchain->acquired_images) );
++    if (!swapchain->images || !swapchain->memories || !swapchain->acquired_images)
++    {
++        res = VK_ERROR_OUT_OF_HOST_MEMORY;
++        goto failed;
++    }
++
++    instance->p_vkGetPhysicalDeviceMemoryProperties( physical_device->host.physical_device, &memory_properties );
++
++    for (uint32_t i = 0; i < swapchain->image_count; i++)
++    {
++        VkMemoryRequirements requirements;
++        uint32_t type;
++
++        if ((res = device->p_vkCreateImage( host_device, &create_info, NULL, &swapchain->images[i] ))) goto failed;
++        device->p_vkGetImageMemoryRequirements( host_device, swapchain->images[i], &requirements );
++
++        for (type = 0; type < memory_properties.memoryTypeCount; type++)
++        {
++            if (!(requirements.memoryTypeBits & (1u << type))) continue;
++            if (memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
++        }
++        if (type == memory_properties.memoryTypeCount) type = __builtin_ctz( requirements.memoryTypeBits );
++
++        alloc_info.allocationSize = requirements.size;
++        alloc_info.memoryTypeIndex = type;
++        if ((res = device->p_vkAllocateMemory( host_device, &alloc_info, NULL, &swapchain->memories[i] ))) goto failed;
++        if ((res = device->p_vkBindImageMemory( host_device, swapchain->images[i], swapchain->memories[i], 0 ))) goto failed;
++    }
++
++    return VK_SUCCESS;
++
++failed:
++    WARN( "Failed to create remote swapchain images, res %d\n", res );
++    remote_swapchain_destroy_images( device, swapchain );
++    return res;
++}
++
++/* make a semaphore or fence signaled, -1 is a sync file which has already signaled */
++static VkResult signal_semaphore( struct vulkan_device *device, VkSemaphore semaphore )
++{
++    VkImportSemaphoreFdInfoKHR fd_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
++        .semaphore = semaphore,
++        .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
++        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
++        .fd = -1,
++    };
++    return device->p_vkImportSemaphoreFdKHR( device->host.device, &fd_info );
++}
++
++static VkResult signal_fence( struct vulkan_device *device, VkFence fence )
++{
++    VkImportFenceFdInfoKHR fd_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR,
++        .fence = fence,
++        .flags = VK_FENCE_IMPORT_TEMPORARY_BIT,
++        .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++        .fd = -1,
++    };
++    return device->p_vkImportFenceFdKHR( device->host.device, &fd_info );
++}
++
++/* hand out an image the client does not hold. Images are idle once released, as the copies to the remote
++ * swapchain complete before vkQueuePresentKHR returns, so the semaphore and fence are signaled right away */
++static VkResult remote_swapchain_acquire_image( struct vulkan_device *device, struct swapchain *swapchain, uint64_t timeout,
++                                                struct vulkan_semaphore *semaphore, struct vulkan_fence *fence, uint32_t *image_index )
++{
++    uint32_t i, index = 0;
++    VkResult res;
++
++    for (i = 0; i < swapchain->image_count; i++)
++    {
++        index = (swapchain->next_image + i) % swapchain->image_count;
++        if (!swapchain->acquired_images[index]) break;
++    }
++    if (i == swapchain->image_count) return timeout ? VK_TIMEOUT : VK_NOT_READY;
++
++    if (semaphore && (res = signal_semaphore( device, semaphore->host.semaphore ))) return res;
++    if (fence && (res = signal_fence( device, fence->host.fence ))) return res;
++
++    swapchain->acquired_images[index] = TRUE;
++    swapchain->next_image = (index + 1) % swapchain->image_count;
++    *image_index = index;
++    return VK_SUCCESS;
++}
++
  static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwapchainCreateInfoKHR *create_info,
                                               const VkAllocationCallbacks *allocator, VkSwapchainKHR *ret )
  {
-@@ -1937,7 +2332,9 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+@@ -1931,13 +2712,17 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     if (old_swapchain) create_info_host.oldSwapchain = old_swapchain->obj.host.swapchain;
+ 
+     /* Windows allows client rect to be empty, but host Vulkan often doesn't, adjust extents back to the host capabilities */
+-    res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device, surface->obj.host.surface, &capabilities );
+-    if (res) return res;
++    if (surface->remote) capabilities.minImageExtent.width = capabilities.minImageExtent.height = 1;
++    else if ((res = instance->p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device->host.physical_device,
++                                                                           surface->obj.host.surface, &capabilities )))
++        return res;
+ 
      create_info_host.imageExtent.width = max( create_info_host.imageExtent.width, capabilities.minImageExtent.width );
      create_info_host.imageExtent.height = max( create_info_host.imageExtent.height, capabilities.minImageExtent.height );
  
@@ -499,90 +962,328 @@ index a71436c..f0aae03 100644
          client_surface_set_color_space( surface->client, -1 );
      else if (client_surface_set_color_space( surface->client, create_info->imageColorSpace ))
          create_info_host.imageColorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
-@@ -1963,6 +2360,24 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
-         return res;
-     }
+@@ -1946,7 +2731,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+      * display mode change emulation), MoltenVK's vkQueuePresentKHR returns VK_SUBOPTIMAL_KHR.
+      * Create the swapchain with VkSwapchainPresentScalingCreateInfoEXT to avoid this.
+      */
+-    if (get_surface_rect( surface->hwnd, &client_rect, TRUE ) &&
++    if (!surface->remote && get_surface_rect( surface->hwnd, &client_rect, TRUE ) &&
+         !extents_equals( &create_info_host.imageExtent, &client_rect ) &&
+         instance->extensions.has_VK_EXT_surface_maintenance1 &&
+         physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
+@@ -1957,7 +2742,16 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
  
+     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-    if ((res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain )))
 +    swapchain->acquired = -1;
 +    if (surface->remote)
 +    {
 +        swapchain->format = create_info->imageFormat;
 +        swapchain->image_extents = create_info_host.imageExtent;
-+
-+        res = device->p_vkGetSwapchainImagesKHR( device->host.device, host_swapchain, &swapchain->image_count, NULL );
-+        if (!res && !(swapchain->images = calloc( swapchain->image_count, sizeof(*swapchain->images) ))) res = VK_ERROR_OUT_OF_HOST_MEMORY;
-+        if (!res) res = device->p_vkGetSwapchainImagesKHR( device->host.device, host_swapchain, &swapchain->image_count, swapchain->images );
-+        if (res)
-+        {
-+            device->p_vkDestroySwapchainKHR( device->host.device, host_swapchain, NULL );
-+            free( swapchain->images );
-+            free( swapchain );
-+            return res;
-+        }
++        host_swapchain = VK_NULL_HANDLE;
++        res = remote_swapchain_create_images( device, swapchain, &create_info_host );
 +    }
-+
++    else res = device->p_vkCreateSwapchainKHR( device->host.device, &create_info_host, NULL, &host_swapchain );
++    if (res)
+     {
+         free( swapchain );
+         return res;
+@@ -1966,7 +2760,7 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
      vulkan_object_init( &swapchain->obj.obj, host_swapchain );
      swapchain->surface = surface;
      swapchain->extents = create_info->imageExtent;
-@@ -1982,6 +2397,11 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
+-    instance->p_insert_object( instance, &swapchain->obj.obj );
++    if (host_swapchain) instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
+     *ret = swapchain->obj.client.swapchain;
+     return VK_SUCCESS;
+@@ -1982,8 +2776,16 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
      if (allocator) FIXME( "Support for allocation callbacks not implemented yet\n" );
      if (!swapchain) return;
  
+-    device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+-    instance->p_remove_object( instance, &swapchain->obj.obj );
 +    if (swapchain->pending) device->p_vkWaitForFences( device->host.device, 1, &swapchain->fence, VK_TRUE, UINT64_MAX );
 +    remote_swapchain_destroy_commands( device, swapchain );
 +    remote_swapchain_release( device, swapchain );
-+    free( swapchain->images );
++    remote_swapchain_destroy_images( device, swapchain );
 +
-     device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
-     instance->p_remove_object( instance, &swapchain->obj.obj );
++    if (swapchain->obj.host.swapchain)
++    {
++        device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
++        instance->p_remove_object( instance, &swapchain->obj.obj );
++    }
  
-@@ -2049,6 +2469,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
-     VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
-     struct vulkan_device *device = queue->device;
-     const VkSwapchainKHR *client_swapchains;
-+    VkSemaphore remote_semaphore = 0;
+     free( swapchain );
+ }
+@@ -2003,7 +2805,8 @@ static VkResult win32u_vkAcquireNextImage2KHR( VkDevice client_device, const VkA
+     acquire_info_host.swapchain = swapchain->obj.host.swapchain;
+     acquire_info_host.semaphore = semaphore ? semaphore->host.semaphore : 0;
+     acquire_info_host.fence = fence ? fence->host.fence : 0;
+-    res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
++    if (surface->remote) res = remote_swapchain_acquire_image( device, swapchain, acquire_info->timeout, semaphore, fence, image_index );
++    else res = device->p_vkAcquireNextImage2KHR( device->host.device, &acquire_info_host, image_index );
+ 
+     if (!res && get_surface_rect( surface->hwnd, &client_rect, FALSE ) &&
+         !extents_equals( &swapchain->extents, &client_rect ))
+@@ -2027,9 +2830,10 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     RECT client_rect;
      VkResult res;
  
+-    res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
+-                                              semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
+-                                              image_index );
++    if (surface->remote) res = remote_swapchain_acquire_image( device, swapchain, timeout, semaphore, fence, image_index );
++    else res = device->p_vkAcquireNextImageKHR( device->host.device, swapchain->obj.host.swapchain, timeout,
++                                                semaphore ? semaphore->host.semaphore : 0, fence ? fence->host.fence : 0,
++                                                image_index );
+ 
+     if (!res && get_surface_rect( surface->hwnd, &client_rect, FALSE ) &&
+         !extents_equals( &swapchain->extents, &client_rect ))
+@@ -2042,20 +2846,144 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     return res;
+ }
+ 
++static VkResult win32u_vkGetSwapchainImagesKHR( VkDevice client_device, VkSwapchainKHR client_swapchain,
++                                                uint32_t *image_count, VkImage *images )
++{
++    struct vulkan_device *device = vulkan_device_from_handle( client_device );
++    struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
++
++    if (swapchain->surface->remote)
++        return fill_array( image_count, images, swapchain->images, swapchain->image_count, sizeof(*images) );
++
++    return device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, image_count, images );
++}
++
++static VkResult win32u_vkReleaseSwapchainImagesKHR( VkDevice client_device, const VkReleaseSwapchainImagesInfoKHR *client_release_info )
++{
++    VkReleaseSwapchainImagesInfoKHR release_info = *client_release_info;
++    struct vulkan_device *device = vulkan_device_from_handle( client_device );
++    struct swapchain *swapchain = swapchain_from_handle( release_info.swapchain );
++
++    if (swapchain->surface->remote)
++    {
++        for (uint32_t i = 0; i < release_info.imageIndexCount; i++)
++            if (release_info.pImageIndices[i] < swapchain->image_count)
++                swapchain->acquired_images[release_info.pImageIndices[i]] = FALSE;
++        return VK_SUCCESS;
++    }
++
++    release_info.swapchain = swapchain->obj.host.swapchain;
++    if (device->p_vkReleaseSwapchainImagesKHR) return device->p_vkReleaseSwapchainImagesKHR( device->host.device, &release_info );
++    return device->p_vkReleaseSwapchainImagesEXT( device->host.device, &release_info );
++}
++
++static VkResult win32u_vkWaitForPresentKHR( VkDevice client_device, VkSwapchainKHR client_swapchain, uint64_t present_id, uint64_t timeout )
++{
++    struct vulkan_device *device = vulkan_device_from_handle( client_device );
++    struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
++
++    /* remote presentation completes in vkQueuePresentKHR */
++    if (swapchain->surface->remote) return VK_SUCCESS;
++    return device->p_vkWaitForPresentKHR( device->host.device, swapchain->obj.host.swapchain, present_id, timeout );
++}
++
++static VkResult win32u_vkWaitForPresent2KHR( VkDevice client_device, VkSwapchainKHR client_swapchain, const VkPresentWait2InfoKHR *wait_info )
++{
++    struct vulkan_device *device = vulkan_device_from_handle( client_device );
++    struct swapchain *swapchain = swapchain_from_handle( client_swapchain );
++
++    if (swapchain->surface->remote) return VK_SUCCESS;
++    return device->p_vkWaitForPresent2KHR( device->host.device, swapchain->obj.host.swapchain, wait_info );
++}
++
++/* layout shared by the VkPresentInfoKHR extensions which have one entry per swapchain */
++struct present_swapchain_entries
++{
++    VkStructureType sType;
++    const void *pNext;
++    uint32_t swapchainCount;
++    const void *entries;
++};
++
++static size_t get_present_swapchain_entry_size( VkStructureType type )
++{
++    switch (type)
++    {
++    case VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR: return sizeof(uint32_t);
++    case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR: return sizeof(uint64_t);
++    case VK_STRUCTURE_TYPE_PRESENT_ID_KHR: return sizeof(uint64_t);
++    case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR: return sizeof(VkPresentRegionKHR);
++    case VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT: return sizeof(VkPresentTimingInfoEXT);
++    case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR: return sizeof(VkFence);
++    case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR: return sizeof(VkPresentModeKHR);
++    default: return 0;
++    }
++}
++
++/* keep only the entries of host swapchains in the per swapchain arrays, remote swapchains have no host swapchain */
++static VkResult compact_present_info( struct mempool *pool, VkPresentInfoKHR *present_info, const BOOL *keep,
++                                      VkSwapchainKHR *swapchains, uint32_t *indices )
++{
++    uint32_t count = present_info->swapchainCount, kept = 0;
++
++    for (uint32_t i = 0; i < count; i++)
++    {
++        if (!keep[i]) continue;
++        swapchains[kept] = present_info->pSwapchains[i];
++        indices[kept] = present_info->pImageIndices[i];
++        kept++;
++    }
++
++    for (VkBaseOutStructure *ext = (VkBaseOutStructure *)present_info->pNext; ext; ext = ext->pNext)
++    {
++        struct present_swapchain_entries *entries = (struct present_swapchain_entries *)ext;
++        size_t size = get_present_swapchain_entry_size( ext->sType );
++        const char *src = entries->entries;
++        char *dst;
++
++        if (!size || entries->swapchainCount != count || !src) continue;
++        if (!(dst = mem_alloc( pool, kept * size ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++        entries->entries = dst;
++        entries->swapchainCount = kept;
++        for (uint32_t i = 0; i < count; i++)
++        {
++            if (!keep[i]) continue;
++            memcpy( dst, src + i * size, size );
++            dst += size;
++        }
++    }
++
++    present_info->swapchainCount = kept;
++    present_info->pSwapchains = swapchains;
++    present_info->pImageIndices = indices;
++    return VK_SUCCESS;
++}
++
+ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
+ {
+     VkPresentInfoKHR *present_info = (VkPresentInfoKHR *)client_present_info; /* cast away const, it has been copied in the thunks */
++    const VkSwapchainPresentFenceInfoKHR *fence_info = find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR );
++    uint32_t swapchain_count = present_info->swapchainCount, remote_count = 0, remote_index = 0;
+     struct vulkan_queue *queue = vulkan_queue_from_handle( client_queue );
+-    VkSwapchainKHR swapchains_buffer[16], *swapchains = swapchains_buffer;
++    VkResult res = VK_SUCCESS, *results = present_info->pResults;
+     struct vulkan_device *device = queue->device;
+-    const VkSwapchainKHR *client_swapchains;
+-    VkResult res;
++    VkSemaphore remote_semaphore = 0;
++    struct mempool pool = {0};
++    VkSwapchainKHR *swapchains;
++    VkResult *host_results;
++    uint32_t *indices;
++    BOOL *keep;
+ 
      TRACE( "queue %p, present_info %p\n", queue, present_info );
-@@ -2064,6 +2485,28 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+ 
+-    if (present_info->swapchainCount > ARRAY_SIZE(swapchains_buffer) &&
+-        !(swapchains = malloc( present_info->swapchainCount * sizeof(*swapchains) )))
++    if (!(swapchains = mem_alloc( &pool, swapchain_count * sizeof(*swapchains) )) ||
++        !(indices = mem_alloc( &pool, swapchain_count * sizeof(*indices) )) ||
++        !(host_results = mem_alloc( &pool, swapchain_count * sizeof(*host_results) )) ||
++        !(keep = mem_alloc( &pool, swapchain_count * sizeof(*keep) )))
++    {
++        mem_free( &pool );
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
+ 
+     for (uint32_t i = 0; i < present_info->waitSemaphoreCount; i++)
+     {
+@@ -2064,39 +2992,92 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
          semaphores[i] = semaphore->host.semaphore;
      }
  
-+    /* copy the images of remote swapchains first, the host present then waits for the copies instead */
-+    for (uint32_t i = 0; i < present_info->swapchainCount; i++)
-+    {
-+        struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
-+
-+        if (!swapchain->surface->remote) continue;
-+        if (remote_semaphore) res = remote_swapchain_copy( queue, swapchain, present_info->pImageIndices[i], 1, &remote_semaphore, &remote_semaphore );
-+        else res = remote_swapchain_copy( queue, swapchain, present_info->pImageIndices[i], present_info->waitSemaphoreCount,
-+                                          present_info->pWaitSemaphores, &remote_semaphore );
-+        if (res)
-+        {
-+            WARN( "Failed to copy remote swapchain %p image, res %d\n", swapchain, res );
-+            if (swapchains != swapchains_buffer) free( swapchains );
-+            return res;
-+        }
-+    }
-+    if (remote_semaphore)
-+    {
-+        present_info->waitSemaphoreCount = 1;
-+        present_info->pWaitSemaphores = &remote_semaphore;
-+    }
-+
-     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+-    for (uint32_t i = 0; i < present_info->swapchainCount; i++)
++    for (uint32_t i = 0; i < swapchain_count; i++)
      {
          struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
-@@ -2077,7 +2520,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
-     {
-         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
-         struct surface *surface = swapchain->surface;
--        client_surface_update( surface->client );
-+        if (surface->client) client_surface_update( surface->client );
+-        swapchains[i] = swapchain->obj.host.swapchain;
++        if (!(keep[i] = !swapchain->surface->remote)) remote_count++;
++        host_results[i] = VK_SUCCESS;
      }
  
-     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
-@@ -2089,7 +2532,8 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+-    client_swapchains = present_info->pSwapchains;
+-    present_info->pSwapchains = swapchains;
+-
+-    for (uint32_t i = 0; i < present_info->swapchainCount; i++)
++    /* copy the images of remote swapchains first, each copy waits for the previous one, and the host
++     * present, if any swapchain has a host swapchain, waits for the last one */
++    for (uint32_t i = 0; i < swapchain_count; i++)
+     {
+-        struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+-        struct surface *surface = swapchain->surface;
+-        client_surface_update( surface->client );
++        struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
++        uint32_t image_index = present_info->pImageIndices[i];
++        VkResult copy_res;
++        BOOL last;
++
++        if (keep[i]) continue;
++        /* nothing waits for the last copy when there is no host present */
++        last = ++remote_index == remote_count && remote_count == swapchain_count;
++
++        if (remote_semaphore) copy_res = remote_swapchain_copy( queue, swapchain, image_index, 1, &remote_semaphore,
++                                                                last ? NULL : &remote_semaphore );
++        else copy_res = remote_swapchain_copy( queue, swapchain, image_index, present_info->waitSemaphoreCount,
++                                               present_info->pWaitSemaphores, last ? NULL : &remote_semaphore );
++        if (image_index < swapchain->image_count) swapchain->acquired_images[image_index] = FALSE;
++
++        if (copy_res)
++        {
++            WARN( "Failed to copy remote swapchain %p image, res %d\n", swapchain, copy_res );
++            mem_free( &pool );
++            return copy_res;
++        }
++
++        /* the fence of the remote present signals once the copy is done */
++        if (fence_info && fence_info->swapchainCount == swapchain_count && fence_info->pFences[i])
++            device->p_vkQueueSubmit( queue->host.queue, 0, NULL, fence_info->pFences[i] );
+     }
+ 
+-    res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
++    if (remote_count < swapchain_count)
++    {
++        const VkSwapchainKHR *client_swapchains = present_info->pSwapchains;
++
++        if (remote_semaphore)
++        {
++            present_info->waitSemaphoreCount = 1;
++            present_info->pWaitSemaphores = &remote_semaphore;
++        }
+ 
+-    for (uint32_t i = 0; i < present_info->swapchainCount; i++)
++        if (remote_count && (res = compact_present_info( &pool, present_info, keep, swapchains, indices )))
++        {
++            mem_free( &pool );
++            return res;
++        }
++
++        for (uint32_t i = 0, j = 0; i < swapchain_count; i++)
++        {
++            struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
++            if (!keep[i]) continue;
++            if (swapchain->surface->client) client_surface_update( swapchain->surface->client );
++            swapchains[j++] = swapchain->obj.host.swapchain;
++        }
++        present_info->pSwapchains = swapchains;
++        present_info->pResults = host_results;
++
++        res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
++
++        /* spread the host results back to the client swapchain order */
++        for (uint32_t i = swapchain_count, j = present_info->swapchainCount; i--;)
++            host_results[i] = keep[i] ? host_results[--j] : VK_SUCCESS;
++        present_info->pSwapchains = client_swapchains;
++    }
++
++    for (uint32_t i = 0; i < swapchain_count; i++)
+     {
+-        struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+-        VkResult swapchain_res = present_info->pResults ? present_info->pResults[i] : res;
++        struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
++        VkResult swapchain_res = host_results[i];
          struct surface *surface = swapchain->surface;
          RECT client_rect;
  
@@ -590,10 +1291,299 @@ index a71436c..f0aae03 100644
 +        if (surface->remote) remote_swapchain_present( device, swapchain );
 +        else client_surface_present( surface->client );
  
-         if (swapchain_res < VK_SUCCESS) continue;
-         if (!get_surface_rect( surface->hwnd, &client_rect, FALSE ))
+-        if (swapchain_res < VK_SUCCESS) continue;
+-        if (!get_surface_rect( surface->hwnd, &client_rect, FALSE ))
++        if (swapchain_res >= VK_SUCCESS && !get_surface_rect( surface->hwnd, &client_rect, FALSE ))
+         {
+             WARN( "Swapchain window %p is invalid, returning VK_ERROR_OUT_OF_DATE_KHR\n", surface->hwnd );
+-            if (present_info->pResults) present_info->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
+-            if (res >= VK_SUCCESS) res = VK_ERROR_OUT_OF_DATE_KHR;
++            swapchain_res = VK_ERROR_OUT_OF_DATE_KHR;
+         }
+         else if (swapchain_res)
+             WARN( "Present returned status %d for swapchain %p\n", swapchain_res, swapchain );
+@@ -2104,12 +3085,15 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         {
+             WARN( "Swapchain size %dx%d does not match client rect %s, returning VK_SUBOPTIMAL_KHR\n",
+                   swapchain->extents.width, swapchain->extents.height, wine_dbgstr_rect( &client_rect ) );
+-            if (present_info->pResults) present_info->pResults[i] = VK_SUBOPTIMAL_KHR;
+-            if (!res) res = VK_SUBOPTIMAL_KHR;
++            swapchain_res = VK_SUBOPTIMAL_KHR;
+         }
++
++        if (results) results[i] = swapchain_res;
++        if (swapchain_res < VK_SUCCESS && res >= VK_SUCCESS) res = swapchain_res;
++        else if (swapchain_res == VK_SUBOPTIMAL_KHR && !res) res = swapchain_res;
+     }
+ 
+-    if (swapchains != swapchains_buffer) free( swapchains );
++    mem_free( &pool );
+ 
+     if (TRACE_ON( fps ))
+     {
+@@ -3043,6 +4027,7 @@ static struct vulkan_funcs vulkan_funcs =
+     .p_vkFreeMemory = win32u_vkFreeMemory,
+     .p_vkGetDeviceBufferMemoryRequirements = win32u_vkGetDeviceBufferMemoryRequirements,
+     .p_vkGetDeviceBufferMemoryRequirementsKHR = win32u_vkGetDeviceBufferMemoryRequirements,
++    .p_vkGetDeviceGroupSurfacePresentModesKHR = win32u_vkGetDeviceGroupSurfacePresentModesKHR,
+     .p_vkGetDeviceImageMemoryRequirements = win32u_vkGetDeviceImageMemoryRequirements,
+     .p_vkGetDeviceQueue = win32u_vkGetDeviceQueue,
+     .p_vkGetDeviceQueue2 = win32u_vkGetDeviceQueue2,
+@@ -3065,8 +4050,11 @@ static struct vulkan_funcs vulkan_funcs =
+     .p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR = win32u_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
+     .p_vkGetPhysicalDeviceSurfaceFormats2KHR = win32u_vkGetPhysicalDeviceSurfaceFormats2KHR,
+     .p_vkGetPhysicalDeviceSurfaceFormatsKHR = win32u_vkGetPhysicalDeviceSurfaceFormatsKHR,
++    .p_vkGetPhysicalDeviceSurfacePresentModesKHR = win32u_vkGetPhysicalDeviceSurfacePresentModesKHR,
++    .p_vkGetPhysicalDeviceSurfaceSupportKHR = win32u_vkGetPhysicalDeviceSurfaceSupportKHR,
+     .p_vkGetPhysicalDeviceWin32PresentationSupportKHR = win32u_vkGetPhysicalDeviceWin32PresentationSupportKHR,
+     .p_vkGetSemaphoreWin32HandleKHR = win32u_vkGetSemaphoreWin32HandleKHR,
++    .p_vkGetSwapchainImagesKHR = win32u_vkGetSwapchainImagesKHR,
+     .p_vkImportFenceWin32HandleKHR = win32u_vkImportFenceWin32HandleKHR,
+     .p_vkImportSemaphoreWin32HandleKHR = win32u_vkImportSemaphoreWin32HandleKHR,
+     .p_vkMapMemory = win32u_vkMapMemory,
+@@ -3075,8 +4063,12 @@ static struct vulkan_funcs vulkan_funcs =
+     .p_vkQueueSubmit = win32u_vkQueueSubmit,
+     .p_vkQueueSubmit2 = win32u_vkQueueSubmit2,
+     .p_vkQueueSubmit2KHR = win32u_vkQueueSubmit2KHR,
++    .p_vkReleaseSwapchainImagesEXT = win32u_vkReleaseSwapchainImagesKHR,
++    .p_vkReleaseSwapchainImagesKHR = win32u_vkReleaseSwapchainImagesKHR,
+     .p_vkUnmapMemory = win32u_vkUnmapMemory,
+     .p_vkUnmapMemory2KHR = win32u_vkUnmapMemory2KHR,
++    .p_vkWaitForPresent2KHR = win32u_vkWaitForPresent2KHR,
++    .p_vkWaitForPresentKHR = win32u_vkWaitForPresentKHR,
+ };
+ 
+ static VkResult nulldrv_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance, VkSurfaceKHR *surface )
+diff --git a/dlls/winevulkan/make_vulkan b/dlls/winevulkan/make_vulkan
+index 7029827edbb..73c95e240c2 100755
+--- a/dlls/winevulkan/make_vulkan
++++ b/dlls/winevulkan/make_vulkan
+@@ -207,6 +207,7 @@ USER_DRIVER_FUNCS = {
+     "vkFreeMemory",
+     "vkGetDeviceBufferMemoryRequirements",
+     "vkGetDeviceBufferMemoryRequirementsKHR",
++    "vkGetDeviceGroupSurfacePresentModesKHR",
+     "vkGetDeviceImageMemoryRequirements",
+     "vkGetDeviceProcAddr",
+     "vkGetDeviceQueue",
+@@ -231,8 +232,11 @@ USER_DRIVER_FUNCS = {
+     "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+     "vkGetPhysicalDeviceSurfaceFormats2KHR",
+     "vkGetPhysicalDeviceSurfaceFormatsKHR",
++    "vkGetPhysicalDeviceSurfacePresentModesKHR",
++    "vkGetPhysicalDeviceSurfaceSupportKHR",
+     "vkGetPhysicalDeviceWin32PresentationSupportKHR",
+     "vkGetSemaphoreWin32HandleKHR",
++    "vkGetSwapchainImagesKHR",
+     "vkImportFenceWin32HandleKHR",
+     "vkImportSemaphoreWin32HandleKHR",
+     "vkMapMemory",
+@@ -241,8 +245,12 @@ USER_DRIVER_FUNCS = {
+     "vkQueueSubmit",
+     "vkQueueSubmit2",
+     "vkQueueSubmit2KHR",
++    "vkReleaseSwapchainImagesEXT",
++    "vkReleaseSwapchainImagesKHR",
+     "vkUnmapMemory",
+     "vkUnmapMemory2KHR",
++    "vkWaitForPresent2KHR",
++    "vkWaitForPresentKHR",
+ }
+ 
+ # functions for which the unix thunk is manually implemented
+diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
+index 7bb1cf1c73b..636d0458038 100644
+--- a/dlls/winevulkan/vulkan_thunks.c
++++ b/dlls/winevulkan/vulkan_thunks.c
+@@ -50623,26 +50623,13 @@ static void convert_VkReleaseCapturedPipelineDataInfoKHR_win32_to_host(const VkR
+         FIXME("Unexpected pNext\n");
+ }
+ 
+-#ifdef _WIN64
+-static void convert_VkReleaseSwapchainImagesInfoKHR_win64_to_host(const VkReleaseSwapchainImagesInfoKHR *in, VkReleaseSwapchainImagesInfoKHR *out)
+-{
+-    if (!in) return;
+-
+-    out->sType = in->sType;
+-    out->pNext = in->pNext;
+-    out->swapchain = vulkan_swapchain_from_handle(in->swapchain)->host.swapchain;
+-    out->imageIndexCount = in->imageIndexCount;
+-    out->pImageIndices = in->pImageIndices;
+-}
+-#endif /* _WIN64 */
+-
+-static void convert_VkReleaseSwapchainImagesInfoKHR_win32_to_host(const VkReleaseSwapchainImagesInfoKHR32 *in, VkReleaseSwapchainImagesInfoKHR *out)
++static void convert_VkReleaseSwapchainImagesInfoKHR_win32_to_unwrapped_host(const VkReleaseSwapchainImagesInfoKHR32 *in, VkReleaseSwapchainImagesInfoKHR *out)
+ {
+     if (!in) return;
+ 
+     out->sType = in->sType;
+     out->pNext = NULL;
+-    out->swapchain = vulkan_swapchain_from_handle(in->swapchain)->host.swapchain;
++    out->swapchain = in->swapchain;
+     out->imageIndexCount = in->imageIndexCount;
+     out->pImageIndices = UlongToPtr(in->pImageIndices);
+     if (in->pNext)
+@@ -65380,7 +65367,7 @@ static NTSTATUS thunk64_vkGetDeviceGroupSurfacePresentModesKHR(void *args)
+ 
+     TRACE("%p, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->surface), params->pModes);
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkGetDeviceGroupSurfacePresentModesKHR(vulkan_device_from_handle(params->device)->host.device, vulkan_surface_from_handle(params->surface)->host.surface, params->pModes);
++    params->result = vk_funcs->p_vkGetDeviceGroupSurfacePresentModesKHR(params->device, params->surface, params->pModes);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -65397,7 +65384,7 @@ static NTSTATUS thunk32_vkGetDeviceGroupSurfacePresentModesKHR(void *args)
+ 
+     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->surface), params->pModes);
+ 
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkGetDeviceGroupSurfacePresentModesKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_surface_from_handle(params->surface)->host.surface, (VkDeviceGroupPresentModeFlagsKHR *)UlongToPtr(params->pModes));
++    params->result = vk_funcs->p_vkGetDeviceGroupSurfacePresentModesKHR((VkDevice)UlongToPtr(params->device), params->surface, (VkDeviceGroupPresentModeFlagsKHR *)UlongToPtr(params->pModes));
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -68843,7 +68830,7 @@ static NTSTATUS thunk64_vkGetPhysicalDeviceSurfacePresentModesKHR(void *args)
+ 
+     TRACE("%p, 0x%s, %p, %p\n", params->physicalDevice, wine_dbgstr_longlong(params->surface), params->pPresentModeCount, params->pPresentModes);
+ 
+-    params->result = vulkan_physical_device_from_handle(params->physicalDevice)->instance->p_vkGetPhysicalDeviceSurfacePresentModesKHR(vulkan_physical_device_from_handle(params->physicalDevice)->host.physical_device, params->surface ? vulkan_surface_from_handle(params->surface)->host.surface : 0, params->pPresentModeCount, params->pPresentModes);
++    params->result = vk_funcs->p_vkGetPhysicalDeviceSurfacePresentModesKHR(params->physicalDevice, params->surface, params->pPresentModeCount, params->pPresentModes);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -68861,7 +68848,7 @@ static NTSTATUS thunk32_vkGetPhysicalDeviceSurfacePresentModesKHR(void *args)
+ 
+     TRACE("%#x, 0x%s, %#x, %#x\n", params->physicalDevice, wine_dbgstr_longlong(params->surface), params->pPresentModeCount, params->pPresentModes);
+ 
+-    params->result = vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->instance->p_vkGetPhysicalDeviceSurfacePresentModesKHR(vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->host.physical_device, params->surface ? vulkan_surface_from_handle(params->surface)->host.surface : 0, (uint32_t *)UlongToPtr(params->pPresentModeCount), (VkPresentModeKHR *)UlongToPtr(params->pPresentModes));
++    params->result = vk_funcs->p_vkGetPhysicalDeviceSurfacePresentModesKHR((VkPhysicalDevice)UlongToPtr(params->physicalDevice), params->surface, (uint32_t *)UlongToPtr(params->pPresentModeCount), (VkPresentModeKHR *)UlongToPtr(params->pPresentModes));
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -68872,7 +68859,7 @@ static NTSTATUS thunk64_vkGetPhysicalDeviceSurfaceSupportKHR(void *args)
+ 
+     TRACE("%p, %u, 0x%s, %p\n", params->physicalDevice, params->queueFamilyIndex, wine_dbgstr_longlong(params->surface), params->pSupported);
+ 
+-    params->result = vulkan_physical_device_from_handle(params->physicalDevice)->instance->p_vkGetPhysicalDeviceSurfaceSupportKHR(vulkan_physical_device_from_handle(params->physicalDevice)->host.physical_device, params->queueFamilyIndex, vulkan_surface_from_handle(params->surface)->host.surface, params->pSupported);
++    params->result = vk_funcs->p_vkGetPhysicalDeviceSurfaceSupportKHR(params->physicalDevice, params->queueFamilyIndex, params->surface, params->pSupported);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -68890,7 +68877,7 @@ static NTSTATUS thunk32_vkGetPhysicalDeviceSurfaceSupportKHR(void *args)
+ 
+     TRACE("%#x, %u, 0x%s, %#x\n", params->physicalDevice, params->queueFamilyIndex, wine_dbgstr_longlong(params->surface), params->pSupported);
+ 
+-    params->result = vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->instance->p_vkGetPhysicalDeviceSurfaceSupportKHR(vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->host.physical_device, params->queueFamilyIndex, vulkan_surface_from_handle(params->surface)->host.surface, (VkBool32 *)UlongToPtr(params->pSupported));
++    params->result = vk_funcs->p_vkGetPhysicalDeviceSurfaceSupportKHR((VkPhysicalDevice)UlongToPtr(params->physicalDevice), params->queueFamilyIndex, params->surface, (VkBool32 *)UlongToPtr(params->pSupported));
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -70105,7 +70092,7 @@ static NTSTATUS thunk64_vkGetSwapchainImagesKHR(void *args)
+ 
+     TRACE("%p, 0x%s, %p, %p\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pSwapchainImageCount, params->pSwapchainImages);
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkGetSwapchainImagesKHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->pSwapchainImageCount, params->pSwapchainImages);
++    params->result = vk_funcs->p_vkGetSwapchainImagesKHR(params->device, params->swapchain, params->pSwapchainImageCount, params->pSwapchainImages);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -70123,7 +70110,7 @@ static NTSTATUS thunk32_vkGetSwapchainImagesKHR(void *args)
+ 
+     TRACE("%#x, 0x%s, %#x, %#x\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pSwapchainImageCount, params->pSwapchainImages);
+ 
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkGetSwapchainImagesKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, (uint32_t *)UlongToPtr(params->pSwapchainImageCount), (VkImage *)UlongToPtr(params->pSwapchainImages));
++    params->result = vk_funcs->p_vkGetSwapchainImagesKHR((VkDevice)UlongToPtr(params->device), params->swapchain, (uint32_t *)UlongToPtr(params->pSwapchainImageCount), (VkImage *)UlongToPtr(params->pSwapchainImages));
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -71274,12 +71261,10 @@ static NTSTATUS thunk32_vkReleaseProfilingLockKHR(void *args)
+ static NTSTATUS thunk64_vkReleaseSwapchainImagesEXT(void *args)
+ {
+     struct vkReleaseSwapchainImagesEXT_params *params = args;
+-    VkReleaseSwapchainImagesInfoKHR pReleaseInfo_host;
+ 
+     TRACE("%p, %p\n", params->device, params->pReleaseInfo);
+ 
+-    convert_VkReleaseSwapchainImagesInfoKHR_win64_to_host(params->pReleaseInfo, &pReleaseInfo_host);
+-    params->result = vulkan_device_from_handle(params->device)->p_vkReleaseSwapchainImagesEXT(vulkan_device_from_handle(params->device)->host.device, &pReleaseInfo_host);
++    params->result = vk_funcs->p_vkReleaseSwapchainImagesEXT(params->device, params->pReleaseInfo);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -71296,8 +71281,8 @@ static NTSTATUS thunk32_vkReleaseSwapchainImagesEXT(void *args)
+ 
+     TRACE("%#x, %#x\n", params->device, params->pReleaseInfo);
+ 
+-    convert_VkReleaseSwapchainImagesInfoKHR_win32_to_host((const VkReleaseSwapchainImagesInfoKHR32 *)UlongToPtr(params->pReleaseInfo), &pReleaseInfo_host);
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkReleaseSwapchainImagesEXT(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pReleaseInfo_host);
++    convert_VkReleaseSwapchainImagesInfoKHR_win32_to_unwrapped_host((const VkReleaseSwapchainImagesInfoKHR32 *)UlongToPtr(params->pReleaseInfo), &pReleaseInfo_host);
++    params->result = vk_funcs->p_vkReleaseSwapchainImagesEXT((VkDevice)UlongToPtr(params->device), &pReleaseInfo_host);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -71305,12 +71290,10 @@ static NTSTATUS thunk32_vkReleaseSwapchainImagesEXT(void *args)
+ static NTSTATUS thunk64_vkReleaseSwapchainImagesKHR(void *args)
+ {
+     struct vkReleaseSwapchainImagesKHR_params *params = args;
+-    VkReleaseSwapchainImagesInfoKHR pReleaseInfo_host;
+ 
+     TRACE("%p, %p\n", params->device, params->pReleaseInfo);
+ 
+-    convert_VkReleaseSwapchainImagesInfoKHR_win64_to_host(params->pReleaseInfo, &pReleaseInfo_host);
+-    params->result = vulkan_device_from_handle(params->device)->p_vkReleaseSwapchainImagesKHR(vulkan_device_from_handle(params->device)->host.device, &pReleaseInfo_host);
++    params->result = vk_funcs->p_vkReleaseSwapchainImagesKHR(params->device, params->pReleaseInfo);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -71327,8 +71310,8 @@ static NTSTATUS thunk32_vkReleaseSwapchainImagesKHR(void *args)
+ 
+     TRACE("%#x, %#x\n", params->device, params->pReleaseInfo);
+ 
+-    convert_VkReleaseSwapchainImagesInfoKHR_win32_to_host((const VkReleaseSwapchainImagesInfoKHR32 *)UlongToPtr(params->pReleaseInfo), &pReleaseInfo_host);
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkReleaseSwapchainImagesKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, &pReleaseInfo_host);
++    convert_VkReleaseSwapchainImagesInfoKHR_win32_to_unwrapped_host((const VkReleaseSwapchainImagesInfoKHR32 *)UlongToPtr(params->pReleaseInfo), &pReleaseInfo_host);
++    params->result = vk_funcs->p_vkReleaseSwapchainImagesKHR((VkDevice)UlongToPtr(params->device), &pReleaseInfo_host);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -72573,7 +72556,7 @@ static NTSTATUS thunk64_vkWaitForPresent2KHR(void *args)
+ 
+     TRACE("%p, 0x%s, %p\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresent2KHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->pPresentWait2Info);
++    params->result = vk_funcs->p_vkWaitForPresent2KHR(params->device, params->swapchain, params->pPresentWait2Info);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -72592,7 +72575,7 @@ static NTSTATUS thunk32_vkWaitForPresent2KHR(void *args)
+     TRACE("%#x, 0x%s, %#x\n", params->device, wine_dbgstr_longlong(params->swapchain), params->pPresentWait2Info);
+ 
+     convert_VkPresentWait2InfoKHR_win32_to_host((const VkPresentWait2InfoKHR32 *)UlongToPtr(params->pPresentWait2Info), &pPresentWait2Info_host);
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresent2KHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, &pPresentWait2Info_host);
++    params->result = vk_funcs->p_vkWaitForPresent2KHR((VkDevice)UlongToPtr(params->device), params->swapchain, &pPresentWait2Info_host);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -72603,7 +72586,7 @@ static NTSTATUS thunk64_vkWaitForPresentKHR(void *args)
+ 
+     TRACE("%p, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
+ 
+-    params->result = vulkan_device_from_handle(params->device)->p_vkWaitForPresentKHR(vulkan_device_from_handle(params->device)->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
++    params->result = vk_funcs->p_vkWaitForPresentKHR(params->device, params->swapchain, params->presentId, params->timeout);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -72621,7 +72604,7 @@ static NTSTATUS thunk32_vkWaitForPresentKHR(void *args)
+ 
+     TRACE("%#x, 0x%s, 0x%s, 0x%s\n", params->device, wine_dbgstr_longlong(params->swapchain), wine_dbgstr_longlong(params->presentId), wine_dbgstr_longlong(params->timeout));
+ 
+-    params->result = vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->p_vkWaitForPresentKHR(vulkan_device_from_handle((VkDevice)UlongToPtr(params->device))->host.device, vulkan_swapchain_from_handle(params->swapchain)->host.swapchain, params->presentId, params->timeout);
++    params->result = vk_funcs->p_vkWaitForPresentKHR((VkDevice)UlongToPtr(params->device), params->swapchain, params->presentId, params->timeout);
+     return STATUS_SUCCESS;
+ }
+ 
 diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
-index d2209a3..0d350a7 100644
+index d2209a3ef54..1dab79a8570 100644
 --- a/include/wine/vulkan_driver.h
 +++ b/include/wine/vulkan_driver.h
 @@ -89,7 +89,7 @@ struct VkDevice_T
@@ -601,11 +1591,41 @@ index d2209a3..0d350a7 100644
  
  /* Wine internal vulkan driver version, needs to be bumped upon vulkan_funcs changes. */
 -#define WINE_VULKAN_DRIVER_VERSION 48
-+#define WINE_VULKAN_DRIVER_VERSION 49
++#define WINE_VULKAN_DRIVER_VERSION 50
  
  struct vulkan_object
  {
-@@ -356,6 +356,12 @@ struct vulkan_funcs
+@@ -316,6 +316,7 @@ struct vulkan_funcs
+     PFN_vkFreeMemory p_vkFreeMemory;
+     PFN_vkGetDeviceBufferMemoryRequirements p_vkGetDeviceBufferMemoryRequirements;
+     PFN_vkGetDeviceBufferMemoryRequirementsKHR p_vkGetDeviceBufferMemoryRequirementsKHR;
++    PFN_vkGetDeviceGroupSurfacePresentModesKHR p_vkGetDeviceGroupSurfacePresentModesKHR;
+     PFN_vkGetDeviceImageMemoryRequirements p_vkGetDeviceImageMemoryRequirements;
+     PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr;
+     PFN_vkGetDeviceQueue p_vkGetDeviceQueue;
+@@ -340,8 +341,11 @@ struct vulkan_funcs
+     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR p_vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+     PFN_vkGetPhysicalDeviceSurfaceFormats2KHR p_vkGetPhysicalDeviceSurfaceFormats2KHR;
+     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR p_vkGetPhysicalDeviceSurfaceFormatsKHR;
++    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR p_vkGetPhysicalDeviceSurfacePresentModesKHR;
++    PFN_vkGetPhysicalDeviceSurfaceSupportKHR p_vkGetPhysicalDeviceSurfaceSupportKHR;
+     PFN_vkGetPhysicalDeviceWin32PresentationSupportKHR p_vkGetPhysicalDeviceWin32PresentationSupportKHR;
+     PFN_vkGetSemaphoreWin32HandleKHR p_vkGetSemaphoreWin32HandleKHR;
++    PFN_vkGetSwapchainImagesKHR p_vkGetSwapchainImagesKHR;
+     PFN_vkImportFenceWin32HandleKHR p_vkImportFenceWin32HandleKHR;
+     PFN_vkImportSemaphoreWin32HandleKHR p_vkImportSemaphoreWin32HandleKHR;
+     PFN_vkMapMemory p_vkMapMemory;
+@@ -350,12 +354,22 @@ struct vulkan_funcs
+     PFN_vkQueueSubmit p_vkQueueSubmit;
+     PFN_vkQueueSubmit2 p_vkQueueSubmit2;
+     PFN_vkQueueSubmit2KHR p_vkQueueSubmit2KHR;
++    PFN_vkReleaseSwapchainImagesEXT p_vkReleaseSwapchainImagesEXT;
++    PFN_vkReleaseSwapchainImagesKHR p_vkReleaseSwapchainImagesKHR;
+     PFN_vkUnmapMemory p_vkUnmapMemory;
+     PFN_vkUnmapMemory2KHR p_vkUnmapMemory2KHR;
++    PFN_vkWaitForPresent2KHR p_vkWaitForPresent2KHR;
++    PFN_vkWaitForPresentKHR p_vkWaitForPresentKHR;
+ };
  
  /* interface between win32u and the user drivers */
  struct client_surface;
