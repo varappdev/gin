@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 5 Dec 2026 17:24:45 +0000
+Subject: [PATCH 3/3] win32u: Write remote swapchain images through a buffer
+ when the device cannot use their modifier.
+
+The toplevel process allocates remote swapchain images on its own GPU,
+with a modifier of that GPU, and the presenting process may render on
+another one: on hybrid laptops Studio draws on the integrated Intel GPU
+while WebView2 renders on the NVIDIA one, which cannot use the Intel
+X tiled layout but still accepts creating the image, and writes it as
+its own layout.
+
+When the device doesn't list the modifier, import the dma-buf as a
+buffer instead, blit to a staging image, and copy it to the buffer tile
+by tile, for the linear and Intel X tiled layouts.
+---
+ dlls/win32u/vulkan.c | 239 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 237 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 9402e0fb7ee..bb54ba7fbcb 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -156,6 +156,12 @@ struct remote_image
+     D3DKMT_HANDLE local;            /* remote swapchain image this was imported from */
+     VkImage image;
+     VkDeviceMemory memory;
++    /* when the device cannot use the image modifier, the memory is a buffer written from a staging image */
++    VkBuffer buffer;
++    VkImage staging;
++    VkDeviceMemory staging_memory;
++    VkBufferImageCopy *regions;
++    UINT region_count;
+ };
+ 
+ struct swapchain
+@@ -2213,11 +2219,194 @@ static VkFormat get_remote_image_format( const struct fd_desc *desc, VkFormat sw
+ 
+ static void remote_image_destroy( struct vulkan_device *device, struct remote_image *image )
+ {
++    if (image->buffer) device->p_vkDestroyBuffer( device->host.device, image->buffer, NULL );
+     if (image->image) device->p_vkDestroyImage( device->host.device, image->image, NULL );
+     if (image->memory) device->p_vkFreeMemory( device->host.device, image->memory, NULL );
++    if (image->staging) device->p_vkDestroyImage( device->host.device, image->staging, NULL );
++    if (image->staging_memory) device->p_vkFreeMemory( device->host.device, image->staging_memory, NULL );
++    free( image->regions );
+     memset( image, 0, sizeof(*image) );
+ }
+ 
++#define DRM_FORMAT_MOD_LINEAR    0
++#define I915_FORMAT_MOD_X_TILED  ((1ull << 56) | 1)
++
++/* whether the device can create an image with the given modifier, and blit to it */
++static BOOL is_modifier_supported( struct vulkan_device *device, VkFormat format, UINT64 modifier )
++{
++    struct vulkan_physical_device *physical_device = device->physical_device;
++    struct vulkan_instance *instance = physical_device->instance;
++    PFN_vkGetPhysicalDeviceFormatProperties2 p_vkGetPhysicalDeviceFormatProperties2;
++    VkDrmFormatModifierPropertiesListEXT list = {.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
++    VkFormatProperties2 properties = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list};
++    const VkFormatFeatureFlags features = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
++    BOOL supported = FALSE;
++
++    if (!(p_vkGetPhysicalDeviceFormatProperties2 = instance->p_vkGetPhysicalDeviceFormatProperties2))
++        p_vkGetPhysicalDeviceFormatProperties2 = instance->p_vkGetPhysicalDeviceFormatProperties2KHR;
++    if (!p_vkGetPhysicalDeviceFormatProperties2) return FALSE;
++
++    p_vkGetPhysicalDeviceFormatProperties2( physical_device->host.physical_device, format, &properties );
++    if (!(list.pDrmFormatModifierProperties = calloc( list.drmFormatModifierCount, sizeof(*list.pDrmFormatModifierProperties) ))) return FALSE;
++    p_vkGetPhysicalDeviceFormatProperties2( physical_device->host.physical_device, format, &properties );
++
++    for (uint32_t i = 0; i < list.drmFormatModifierCount; i++)
++    {
++        const VkDrmFormatModifierPropertiesEXT *props = list.pDrmFormatModifierProperties + i;
++        if (props->drmFormatModifier != modifier || props->drmFormatModifierPlaneCount != 1) continue;
++        supported = (props->drmFormatModifierTilingFeatures & features) == features;
++    }
++
++    free( list.pDrmFormatModifierProperties );
++    return supported;
++}
++
++/* the buffer copies writing an image in the layout of a modifier the device cannot use itself, the tiled
++ * layouts as described in drm_fourcc.h: each tile is a block of rows of the stride of the tile */
++static UINT get_modifier_copy_regions( UINT64 modifier, UINT offset, UINT stride, SIZE size, VkBufferImageCopy **regions )
++{
++    const VkImageSubresourceLayers layers = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    UINT tile_width, tile_height, count = 0;
++
++    switch (modifier)
++    {
++    case DRM_FORMAT_MOD_LINEAR:
++        tile_width = stride / 4;
++        tile_height = size.cy;
++        break;
++    case I915_FORMAT_MOD_X_TILED:  /* 512 bytes by 8 rows, without bit 6 swizzling since Gen 11 */
++        tile_width = 512 / 4;
++        tile_height = 8;
++        break;
++    default:
++        return 0;
++    }
++
++    if (stride % 4 || stride / 4 < size.cx || (stride / 4) % tile_width || offset % 4) return 0;
++    if (!(*regions = calloc( (stride / 4 / tile_width) * ((size.cy + tile_height - 1) / tile_height), sizeof(**regions) ))) return 0;
++
++    for (UINT y = 0; y < size.cy; y += tile_height)
++    {
++        for (UINT x = 0; x < size.cx; x += tile_width)
++        {
++            VkBufferImageCopy *region = *regions + count++;
++            region->bufferOffset = offset + y * stride + x * 4 * tile_height;
++            region->bufferRowLength = tile_width;
++            region->bufferImageHeight = tile_height;
++            region->imageSubresource = layers;
++            region->imageOffset.x = x;
++            region->imageOffset.y = y;
++            region->imageExtent.width = min( tile_width, size.cx - x );
++            region->imageExtent.height = min( tile_height, size.cy - y );
++            region->imageExtent.depth = 1;
++        }
++    }
++
++    return count;
++}
++
++static uint32_t get_memory_type( struct vulkan_device *device, uint32_t type_bits, VkMemoryPropertyFlags flags )
++{
++    const VkPhysicalDeviceMemoryProperties *properties = &device->physical_device->memory_properties;
++
++    for (uint32_t type = 0; type < properties->memoryTypeCount; type++)
++    {
++        if (!(type_bits & (1u << type))) continue;
++        if ((properties->memoryTypes[type].propertyFlags & flags) == flags) return type;
++    }
++    return __builtin_ctz( type_bits );
++}
++
++/* import a remote swapchain image whose modifier the device cannot use, such as one from another GPU, as a
++ * buffer, which presenting writes through an image of the swapchain format in that modifier layout */
++static VkResult remote_image_import_buffer( struct vulkan_device *device, const struct fd_desc *desc, VkFormat format,
++                                            int fd, SIZE size, struct remote_image *image )
++{
++    VkExternalMemoryBufferCreateInfo external_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    VkBufferCreateInfo buffer_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++        .pNext = &external_info,
++        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++    };
++    VkImageCreateInfo staging_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = format,
++        .extent = {size.cx, size.cy, 1},
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++    };
++    VkMemoryFdPropertiesKHR fd_props = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
++    VkMemoryDedicatedAllocateInfo dedicated_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++    VkImportMemoryFdInfoKHR import_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++        .pNext = &dedicated_info,
++        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    VkMemoryAllocateInfo alloc_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import_info};
++    VkDevice host_device = device->host.device;
++    VkMemoryRequirements requirements;
++    UINT64 modifier = desc->dma_buf.modifier;
++    uint32_t type_bits, tile_height;
++    VkResult res;
++
++    if (!(image->region_count = get_modifier_copy_regions( modifier, desc->dma_buf.offset, desc->dma_buf.stride, size, &image->regions )))
++    {
++        FIXME( "Unsupported remote image modifier %s stride %u for this device\n", wine_dbgstr_longlong( modifier ), desc->dma_buf.stride );
++        close( fd );
++        return VK_ERROR_FORMAT_NOT_SUPPORTED;
++    }
++    /* whole rows of tiles */
++    tile_height = image->regions[0].bufferImageHeight;
++    buffer_info.size = desc->dma_buf.offset + (VkDeviceSize)desc->dma_buf.stride * ((size.cy + tile_height - 1) / tile_height * tile_height);
++
++    TRACE( "Copying to remote image with modifier %s through a buffer, %u regions\n", wine_dbgstr_longlong( modifier ), image->region_count );
++
++    if ((res = device->p_vkCreateBuffer( host_device, &buffer_info, NULL, &image->buffer ))) goto failed;
++    device->p_vkGetBufferMemoryRequirements( host_device, image->buffer, &requirements );
++    if ((res = device->p_vkGetMemoryFdPropertiesKHR( host_device, import_info.handleType, fd, &fd_props ))) goto failed;
++    if (!(type_bits = requirements.memoryTypeBits & fd_props.memoryTypeBits))
++    {
++        res = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++        goto failed;
++    }
++
++    alloc_info.allocationSize = requirements.size;
++    alloc_info.memoryTypeIndex = __builtin_ctz( type_bits );
++    dedicated_info.buffer = image->buffer;
++    import_info.fd = fd;
++    if ((res = device->p_vkAllocateMemory( host_device, &alloc_info, NULL, &image->memory ))) goto failed;
++    fd = -1; /* owned by the memory now */
++    if ((res = device->p_vkBindBufferMemory( host_device, image->buffer, image->memory, 0 ))) goto failed;
++
++    if ((res = device->p_vkCreateImage( host_device, &staging_info, NULL, &image->staging ))) goto failed;
++    device->p_vkGetImageMemoryRequirements( host_device, image->staging, &requirements );
++    alloc_info.pNext = NULL;
++    alloc_info.allocationSize = requirements.size;
++    alloc_info.memoryTypeIndex = get_memory_type( device, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
++    if ((res = device->p_vkAllocateMemory( host_device, &alloc_info, NULL, &image->staging_memory ))) goto failed;
++    if ((res = device->p_vkBindImageMemory( host_device, image->staging, image->staging_memory, 0 ))) goto failed;
++
++    return VK_SUCCESS;
++
++failed:
++    if (fd >= 0) close( fd );
++    return res;
++}
++
+ /* import a remote swapchain image, exported as a dma-buf by the toplevel process */
+ static VkResult remote_image_import( struct vulkan_device *device, struct swapchain *swapchain, D3DKMT_HANDLE local,
+                                      SIZE size, struct remote_image *image )
+@@ -2274,6 +2463,20 @@ static VkResult remote_image_import( struct vulkan_device *device, struct swapch
+     plane.offset = desc.dma_buf.offset;
+     plane.rowPitch = desc.dma_buf.stride;
+ 
++    if (!is_modifier_supported( device, create_info.format, desc.dma_buf.modifier ))
++    {
++        if ((fd = get_d3dkmt_unix_fd( local )) < 0)
++        {
++            res = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            goto failed;
++        }
++        res = remote_image_import_buffer( device, &desc, create_info.format, fd, size, image );
++        fd = -1; /* closed or owned by the memory now */
++        if (res) goto failed;
++        image->local = local;
++        return VK_SUCCESS;
++    }
++
+     if ((res = device->p_vkCreateImage( host_device, &create_info, NULL, &image->image ))) goto failed;
+     device->p_vkGetImageMemoryRequirements( host_device, image->image, &requirements );
+ 
+@@ -2382,13 +2585,15 @@ failed:
+     return res;
+ }
+ 
+-static void record_remote_copy( struct vulkan_device *device, struct swapchain *swapchain, VkImage src, VkImage dst )
++static void record_remote_copy( struct vulkan_device *device, struct swapchain *swapchain, VkImage src,
++                                const struct remote_image *remote )
+ {
+     const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+     const VkImageSubresourceLayers layers = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+     VkExtent2D src_extent = swapchain->image_extents;
+     SIZE dst_size = swapchain->remote_size;
+     VkCommandBuffer command_buffer = swapchain->command_buffer;
++    VkImage dst = remote->buffer ? remote->staging : remote->image;
+     VkImageMemoryBarrier barriers[2] =
+     {
+         {
+@@ -2432,6 +2637,36 @@ static void record_remote_copy( struct vulkan_device *device, struct swapchain *
+     barriers[0].dstAccessMask = 0;
+     barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+     barriers[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++
++    if (remote->buffer)
++    {
++        VkBufferMemoryBarrier buffer_barrier =
++        {
++            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++            /* release the buffer to the toplevel process */
++            .srcQueueFamilyIndex = swapchain->queue_family,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
++            .buffer = remote->buffer,
++            .size = VK_WHOLE_SIZE,
++        };
++
++        barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        device->p_vkCmdPipelineBarrier( command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                        0, 0, NULL, 0, NULL, 1, &barriers[1] );
++
++        /* write the image in the layout of the remote image modifier */
++        device->p_vkCmdCopyImageToBuffer( command_buffer, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, remote->buffer,
++                                          remote->region_count, remote->regions );
++
++        device->p_vkCmdPipelineBarrier( command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                        0, 0, NULL, 1, &buffer_barrier, 1, &barriers[0] );
++        return;
++    }
++
+     /* release the image to the toplevel process */
+     barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+     barriers[1].dstAccessMask = 0;
+@@ -2489,7 +2724,7 @@ static VkResult remote_swapchain_copy( struct vulkan_queue *queue, struct swapch
+ 
+     device->p_vkResetCommandBuffer( swapchain->command_buffer, 0 );
+     device->p_vkBeginCommandBuffer( swapchain->command_buffer, &begin_info );
+-    if (remote_image) record_remote_copy( device, swapchain, swapchain->images[image_index], remote_image->image );
++    if (remote_image) record_remote_copy( device, swapchain, swapchain->images[image_index], remote_image );
+     device->p_vkEndCommandBuffer( swapchain->command_buffer );
+ 
+     submit.waitSemaphoreCount = wait_count;
