@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 5 Dec 2026 17:50:23 +0000
+Subject: [PATCH 4/4] win32u: Allocate exported OpenGL swapchain images with
+ GBM when EGL exports them compressed.
+
+NVIDIA's GL driver exports textures in compressed block linear modifiers that
+no other driver, its own Vulkan driver included, can import, so a Vulkan
+swapchain of another process could not use them. Allocate the images with GBM
+instead, in one of the uncompressed modifiers the EGL display renders to.
+---
+ dlls/win32u/opengl.c | 127 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 126 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 873bc47b49c..661e005eee1 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -26,6 +26,7 @@
+ #include <assert.h>
+ #include <pthread.h>
+ #include <dlfcn.h>
++#include <fcntl.h>
+ #include <unistd.h>
+ 
+ #include "ntstatus.h"
+@@ -1688,6 +1689,119 @@ static void egldrv_pbuffer_destroy( struct opengl_drawable *drawable )
+     TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
+ }
+ 
++#define DRM_FORMAT_MOD_VENDOR_NVIDIA  0x03
++
++/* NVIDIA block linear modifiers with compression, which only NVIDIA's GL driver itself can import */
++static BOOL is_modifier_compressed( UINT64 modifier )
++{
++    if (modifier >> 56 != DRM_FORMAT_MOD_VENDOR_NVIDIA || !(modifier & 0x10)) return FALSE;
++    return (modifier >> 23) & 7;
++}
++
++/* the few GBM entry points used, from gbm.h, loaded with libgbm when needed */
++struct gbm_device;
++struct gbm_bo;
++#define GBM_BO_USE_RENDERING  (1 << 2)
++
++static struct
++{
++    struct gbm_device *device;
++    struct gbm_device *(*p_gbm_create_device)( int fd );
++    struct gbm_bo *(*p_gbm_bo_create_with_modifiers2)( struct gbm_device *gbm, UINT width, UINT height, UINT format,
++                                                       const UINT64 *modifiers, UINT count, UINT flags );
++    void (*p_gbm_bo_destroy)( struct gbm_bo *bo );
++    int (*p_gbm_bo_get_fd)( struct gbm_bo *bo );
++    UINT (*p_gbm_bo_get_stride)( struct gbm_bo *bo );
++    UINT (*p_gbm_bo_get_offset)( struct gbm_bo *bo, int plane );
++    UINT64 (*p_gbm_bo_get_modifier)( struct gbm_bo *bo );
++    int (*p_gbm_bo_get_plane_count)( struct gbm_bo *bo );
++} gbm;
++
++static void gbm_init(void)
++{
++    const struct opengl_funcs *funcs = &display_funcs;
++    const struct egl_platform *egl = &display_egl;
++    const char *node = NULL;
++    void *handle;
++    int fd;
++
++    if (egl->device && funcs->p_eglQueryDeviceStringEXT &&
++        !(node = funcs->p_eglQueryDeviceStringEXT( egl->device, EGL_DRM_RENDER_NODE_FILE_EXT )))
++        node = funcs->p_eglQueryDeviceStringEXT( egl->device, EGL_DRM_DEVICE_FILE_EXT );
++    if (!node)
++    {
++        WARN( "Failed to find the DRM device of the EGL display\n" );
++        return;
++    }
++    if (!(handle = dlopen( "libgbm.so.1", RTLD_NOW )))
++    {
++        WARN( "Failed to load libgbm: %s\n", dlerror() );
++        return;
++    }
++
++#define LOAD_FUNCPTR( name ) if (!(gbm.p_##name = dlsym( handle, #name ))) goto failed
++    LOAD_FUNCPTR( gbm_create_device );
++    LOAD_FUNCPTR( gbm_bo_create_with_modifiers2 );
++    LOAD_FUNCPTR( gbm_bo_destroy );
++    LOAD_FUNCPTR( gbm_bo_get_fd );
++    LOAD_FUNCPTR( gbm_bo_get_stride );
++    LOAD_FUNCPTR( gbm_bo_get_offset );
++    LOAD_FUNCPTR( gbm_bo_get_modifier );
++    LOAD_FUNCPTR( gbm_bo_get_plane_count );
++#undef LOAD_FUNCPTR
++
++    if ((fd = open( node, O_RDWR | O_CLOEXEC )) < 0) goto failed;
++    if (!(gbm.device = gbm.p_gbm_create_device( fd ))) close( fd );
++    else TRACE( "Created GBM device %p for %s\n", gbm.device, node );
++    return;
++
++failed:
++    WARN( "Failed to initialize GBM for %s\n", node );
++    dlclose( handle );
++}
++
++/* allocate a dma-buf for an image of the given format in one of the modifiers that the EGL display can render
++ * to and that other drivers can import too, as EGL exports textures in modifiers only the GL driver can use */
++static int gbm_export_image( UINT format, SIZE size, struct fd_desc *desc )
++{
++    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
++    const struct opengl_funcs *funcs = &display_funcs;
++    const struct egl_platform *egl = &display_egl;
++    EGLuint64KHR *modifiers = NULL;
++    EGLBoolean *external = NULL;
++    EGLint count = 0, i, j;
++    struct gbm_bo *bo;
++    int fd = -1;
++
++    pthread_once( &init_once, gbm_init );
++    if (!gbm.device) return -1;
++
++    if (!funcs->p_eglQueryDmaBufModifiersEXT( egl->display, format, 0, NULL, NULL, &count ) || !count) return -1;
++    if (!(modifiers = calloc( count, sizeof(*modifiers) )) || !(external = calloc( count, sizeof(*external) ))) goto done;
++    if (!funcs->p_eglQueryDmaBufModifiersEXT( egl->display, format, count, modifiers, external, &count )) goto done;
++    for (i = j = 0; i < count; i++)
++        if (!external[i] && !is_modifier_compressed( modifiers[i] )) modifiers[j++] = modifiers[i];
++
++    if (!(bo = gbm.p_gbm_bo_create_with_modifiers2( gbm.device, size.cx, size.cy, format, modifiers, j, GBM_BO_USE_RENDERING )))
++    {
++        WARN( "Failed to create GBM buffer of size %s\n", debugstr_size( &size ) );
++        goto done;
++    }
++    if (gbm.p_gbm_bo_get_plane_count( bo ) == 1 && (fd = gbm.p_gbm_bo_get_fd( bo )) >= 0)
++    {
++        desc->format = format;
++        desc->dma_buf.modifier = gbm.p_gbm_bo_get_modifier( bo );
++        desc->dma_buf.stride = gbm.p_gbm_bo_get_stride( bo );
++        desc->dma_buf.offset = gbm.p_gbm_bo_get_offset( bo, 0 );
++    }
++    gbm.p_gbm_bo_destroy( bo );
++
++done:
++    free( external );
++    free( modifiers );
++    return fd;
++}
++
+ static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *global )
+ {
+     const struct opengl_funcs *funcs = &display_funcs;
+@@ -1709,7 +1823,18 @@ static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *globa
+ 
+     if (!(image = funcs->p_eglCreateImage( egl->display, context->host_context, EGL_GL_TEXTURE_2D, (EGLClientBuffer)(uintptr_t)texture, NULL ))) goto failed;
+     if (!funcs->p_eglExportDMABUFImageQueryMESA( egl->display, image, &desc.format, &planes, &desc.dma_buf.modifier ) || planes != 1) goto failed;
+-    if (!funcs->p_eglExportDMABUFImageMESA( egl->display, image, &fd, &desc.dma_buf.stride, &desc.dma_buf.offset )) goto failed;
++    if (is_modifier_compressed( desc.dma_buf.modifier ) && egl->extensions[EGL_EXT_image_dma_buf_import_modifiers])
++    {
++        GLint width, height;
++        SIZE size;
++
++        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width );
++        funcs->p_glGetTexLevelParameteriv( GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height );
++        size.cx = width;
++        size.cy = height;
++        if ((fd = gbm_export_image( desc.format, size, &desc )) < 0) goto failed;
++    }
++    else if (!funcs->p_eglExportDMABUFImageMESA( egl->display, image, &fd, &desc.dma_buf.stride, &desc.dma_buf.offset )) goto failed;
+     TRACE( "Exported texture %u as image %p fd %d stride %d offset %d fourcc %s modifier %#jx\n", texture, image, fd,
+            desc.dma_buf.stride, desc.dma_buf.offset, debugstr_fourcc(desc.format), (intmax_t)desc.dma_buf.modifier );
+ 

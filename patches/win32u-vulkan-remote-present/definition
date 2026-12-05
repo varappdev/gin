@@ -2,3 +2,4 @@ Title: Show Vulkan output that another process renders into a window, such as We
 Fixes: Roblox Studio: the Toolbox's Creator Store (WebView2) stays blank, freezes for about 40 seconds, then fails with "An unexpected error occurred"
 Fixes: Roblox Studio: the Toolbox's Creator Store (WebView2) stays blank on NVIDIA GPUs, whose Vulkan driver lacks VK_EXT_headless_surface
 Fixes: Roblox Studio: on hybrid Intel/NVIDIA laptops, the Toolbox's Creator Store (WebView2) shows scrambled stripes, as WebView2 renders on the NVIDIA GPU into images Studio allocates on the Intel one
+Fixes: Roblox Studio: with the dedicated NVIDIA GPU selected (PRIME render offload), the Toolbox's Creator Store (WebView2) never renders, as NVIDIA's GL exports Studio's images in compressed layouts its Vulkan driver cannot import

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: varappdev <virijnoveanu@gmail.com>
 Date: Sat, 5 Dec 2026 17:24:45 +0000
-Subject: [PATCH 3/3] win32u: Write remote swapchain images through a buffer
+Subject: [PATCH 3/4] win32u: Write remote swapchain images through a buffer
  when the device cannot use their modifier.
 
 The toplevel process allocates remote swapchain images on its own GPU,
