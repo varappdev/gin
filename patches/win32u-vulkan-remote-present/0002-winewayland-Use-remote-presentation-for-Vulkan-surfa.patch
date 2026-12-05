@@ -12,7 +12,7 @@ toplevel was never shown, and presentation waits never completed.
  1 file changed, 17 insertions(+)
 
 diff --git a/dlls/winewayland.drv/vulkan.c b/dlls/winewayland.drv/vulkan.c
-index b2c435cb..5473a4db 100644
+index b2c435c..5473a4d 100644
 --- a/dlls/winewayland.drv/vulkan.c
 +++ b/dlls/winewayland.drv/vulkan.c
 @@ -38,6 +38,15 @@ WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
