@@ -1,0 +1,3 @@
+Title: Clip GPU-rendered child windows to their parent windows on the Wayland driver
+Fixes: Roblox Studio: in device emulation, a viewport larger than its pane draws over the controls around it, which stay clickable underneath
+Depends: winewayland-other-process-children

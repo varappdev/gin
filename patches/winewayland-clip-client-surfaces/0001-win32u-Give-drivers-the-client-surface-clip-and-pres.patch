@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Rijnoveanu <>
+Date: Sat, 5 Dec 2026 19:17:32 +0000
+Subject: [PATCH 1/2] win32u: Give drivers the client surface clip and
+ presented buffer size.
+
+Child windows are clipped to the client areas of their ancestors, so drivers
+whose host surfaces are not need the visible part of the client surface to
+crop it, and the size of the buffers presented to it to do so safely.
+---
+ dlls/win32u/vulkan.c      | 12 +++++++++
+ dlls/win32u/window.c      | 56 ++++++++++++++++++++++++++++++++-------
+ include/wine/gdi_driver.h |  3 +++
+ 3 files changed, 62 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index bb54ba7fbcb..d76808f109b 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -143,6 +143,7 @@ struct surface
+     struct client_surface *client;  /* NULL for remote surfaces */
+     HWND hwnd;
+     BOOL remote;                    /* presented through the window toplevel process */
++    struct swapchain *swapchain;    /* latest swapchain created for the surface */
+ };
+ 
+ static struct surface *surface_from_handle( VkSurfaceKHR handle )
+@@ -2994,6 +2995,11 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
+     swapchain->extents = create_info->imageExtent;
+     if (host_swapchain) instance->p_insert_object( instance, &swapchain->obj.obj );
+ 
++    /* the driver needs the size of the host buffers to crop them, set it before they are presented */
++    surface->swapchain = swapchain;
++    if (surface->client) client_surface_set_buffer_size( surface->client, create_info_host.imageExtent.width,
++                                                         create_info_host.imageExtent.height );
++
+     *ret = swapchain->obj.client.swapchain;
+     return VK_SUCCESS;
+ }
+@@ -3019,6 +3025,12 @@ static void win32u_vkDestroySwapchainKHR( VkDevice client_device, VkSwapchainKHR
+         instance->p_remove_object( instance, &swapchain->obj.obj );
+     }
+ 
++    if (swapchain->surface->swapchain == swapchain)
++    {
++        swapchain->surface->swapchain = NULL;
++        if (swapchain->surface->client) client_surface_set_buffer_size( swapchain->surface->client, 0, 0 );
++    }
++
+     free( swapchain );
+ }
+ 
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index b176fe0e343..05dfc5e051b 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -330,25 +330,51 @@ void detach_client_surfaces( HWND hwnd )
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
+-static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_rect )
++/* clip a rect in toplevel client coordinates to the client areas of the window ancestors */
++static void clip_to_ancestors( HWND toplevel, HWND hwnd, RECT *clip, UINT dpi )
++{
++    HWND parent = hwnd;
++    RECT rect;
++
++    while (parent != toplevel && (parent = NtUserGetAncestor( parent, GA_PARENT )))
++    {
++        if (!get_client_rect( parent, &rect, dpi )) break;
++        if (parent != toplevel) map_window_points( parent, toplevel, (POINT *)&rect, 2, dpi );
++        intersect_rect( clip, clip, &rect );
++    }
++}
++
++static RECT get_client_surface_rects( HWND toplevel, HWND hwnd, RECT *monitor_rect, RECT *monitor_clip )
+ {
+     struct ratio scale = get_win_monitor_scale( hwnd );
+     UINT dpi = get_dpi_for_window( hwnd );
+     struct window_rects rects, monitor_rects;
+-    RECT rect = {0};
++    RECT rect = {0}, clip;
+ 
+     if (!toplevel) toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+     get_window_rects( toplevel, COORDS_PARENT, &rects, dpi );
+     monitor_rects = map_window_rects_virt_to_raw( rects, dpi );
+ 
+-    if (get_present_rect( hwnd, &rect, dpi )) OffsetRect( &rect, -rects.client.left, -rects.client.top );
+-    else if (get_client_rect( hwnd, &rect, dpi )) map_window_points( hwnd, toplevel, (POINT *)&rect, 2, dpi );
++    if (get_present_rect( hwnd, &rect, dpi ))
++    {
++        OffsetRect( &rect, -rects.client.left, -rects.client.top );
++        clip = rect;
++    }
++    else
++    {
++        if (get_client_rect( hwnd, &rect, dpi )) map_window_points( hwnd, toplevel, (POINT *)&rect, 2, dpi );
++        clip = rect;
++        if (hwnd != toplevel) clip_to_ancestors( toplevel, hwnd, &clip, dpi );
++    }
+ 
+     *monitor_rect = map_dpi_rect( rect, dpi * scale.den, scale.num );
++    *monitor_clip = map_dpi_rect( clip, dpi * scale.den, scale.num );
+ 
+     /* use toplevel visible rect relative position, so drivers can then assume it */
+     OffsetRect( monitor_rect, monitor_rects.client.left - monitor_rects.visible.left,
+                 monitor_rects.client.top - monitor_rects.visible.top );
++    OffsetRect( monitor_clip, monitor_rects.client.left - monitor_rects.visible.left,
++                monitor_rects.client.top - monitor_rects.visible.top );
+     OffsetRect( &rect, rects.client.left - rects.visible.left,
+                 rects.client.top - rects.visible.top );
+ 
+@@ -361,10 +387,12 @@ static void client_surface_update_locked( struct client_surface *surface )
+     HWND toplevel = surface->toplevel;
+ 
+     surface->toplevel = NtUserGetAncestor( surface->hwnd, GA_ROOT );
+-    surface->virtual_rect = get_client_surface_rects( surface->toplevel, surface->hwnd, &surface->monitor_rect );
++    surface->virtual_rect = get_client_surface_rects( surface->toplevel, surface->hwnd, &surface->monitor_rect,
++                                                      &surface->monitor_clip );
+ 
+-    TRACE( "updating %s, toplevel %p, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ), surface->toplevel,
+-           wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ) );
++    TRACE( "updating %s, toplevel %p, virtual_rect %s, monitor_rect %s, monitor_clip %s\n", debugstr_client_surface( surface ),
++           surface->toplevel, wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ),
++           wine_dbgstr_rect( &surface->monitor_clip ) );
+     surface->funcs->update( surface );
+ 
+     surface->updated = surface->updated || surface->toplevel != toplevel ||
+@@ -404,7 +432,7 @@ void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd
+     surface->format = format;
+     surface->raw = raw;
+     surface->toplevel = toplevel;
+-    surface->virtual_rect = get_client_surface_rects( toplevel, hwnd, &surface->monitor_rect );
++    surface->virtual_rect = get_client_surface_rects( toplevel, hwnd, &surface->monitor_rect, &surface->monitor_clip );
+     list_init( &surface->entry );
+ 
+     TRACE( "created %s, format %d, raw %u, toplevel %p, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ),
+@@ -448,6 +476,16 @@ void client_surface_update( struct client_surface *surface )
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
++/* set the size of the buffers presented to the host surface, zero if they are unknown */
++void client_surface_set_buffer_size( struct client_surface *surface, UINT width, UINT height )
++{
++    pthread_mutex_lock( &surfaces_lock );
++    surface->buffer_size.cx = width;
++    surface->buffer_size.cy = height;
++    if (surface->hwnd) client_surface_update_locked( surface );
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
+ BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space )
+ {
+     BOOL ret;
+@@ -480,7 +518,7 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
+ 
+ SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd )
+ {
+-    RECT monitor, rect = get_client_surface_rects( toplevel, hwnd, &monitor );
++    RECT monitor, clip, rect = get_client_surface_rects( toplevel, hwnd, &monitor, &clip );
+     SIZE size = { max( 1, rect.right - rect.left ), max( 1, rect.bottom - rect.top ) };
+     return size;
+ }
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 03280b6dedb..ec09d71ac30 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -283,12 +283,15 @@ struct client_surface
+     RECT                               virtual_rect;   /* virtual size and position in the toplevel ancestor, relative to its visible rect */
+     RECT                               monitor_rect;   /* raw physical size and position in the toplevel ancestor, relative to its visible rect */
+     BOOL                               raw;            /* use the raw physical position and size for the host client surface */
++    RECT                               monitor_clip;   /* part of monitor_rect inside the client areas of the window ancestors */
++    SIZE                               buffer_size;    /* size of the buffers presented to the host surface, zero if unknown */
+ };
+ 
+ W32KAPI void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd, int format, BOOL raw );
+ W32KAPI void client_surface_add_ref( struct client_surface *surface );
+ W32KAPI void client_surface_release( struct client_surface *surface );
+ W32KAPI void client_surface_present( struct client_surface *surface );
++W32KAPI void client_surface_set_buffer_size( struct client_surface *surface, UINT width, UINT height );
+ W32KAPI void update_client_surfaces( HWND hwnd );
+ W32KAPI void detach_client_surfaces( HWND hwnd );
+ 

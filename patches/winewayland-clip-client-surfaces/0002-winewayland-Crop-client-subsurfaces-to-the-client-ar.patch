@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Victor Rijnoveanu <>
+Date: Sat, 5 Dec 2026 19:17:32 +0000
+Subject: [PATCH 2/2] winewayland: Crop client subsurfaces to the client areas
+ of their window ancestors.
+
+Wayland subsurfaces are not clipped to their parent, so a child window larger
+than its parent, like Roblox Studio's viewport when emulating a large device,
+covered the controls around it.
+---
+ dlls/winewayland.drv/wayland_surface.c | 61 ++++++++++++++++++++------
+ dlls/winewayland.drv/waylanddrv.h      |  6 +++
+ dlls/winewayland.drv/window.c          |  2 +-
+ 3 files changed, 54 insertions(+), 15 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 2571167c432..af420b17359 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -979,26 +979,58 @@ static void wayland_surface_restack_clients(struct wayland_surface *surface)
+ /**********************************************************************
+  *          wayland_surface_reconfigure_client
+  *
+- * Reconfigures the subsurface covering the client area.
++ * Reconfigures the subsurface covering the client area, cropped to the part
++ * of it inside the client areas of the window ancestors, as subsurfaces are
++ * not clipped by the Wayland compositor.
+  */
+ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
+                                                struct wayland_client_surface *client,
+-                                               const RECT *client_rect)
++                                               const RECT *client_rect, const RECT *client_clip,
++                                               SIZE buffer_size)
+ {
+-    RECT rect = client_rect ? *client_rect : client->rect;
++    RECT rect = map_rect_to_surface(surface, *client_rect);
++    RECT clip = map_rect_to_surface(surface, *client_clip);
++    int width = rect.right - rect.left, height = rect.bottom - rect.top;
++    BOOL crop;
+ 
+-    /* The offset of the client area origin relatively to the window origin. */
+-    rect = map_rect_to_surface(surface, rect);
++    /* Cropping is only possible when the buffer size is known, as a source
++     * rectangle outside of the buffer is a fatal protocol error. */
++    crop = buffer_size.cx > 0 && buffer_size.cy > 0 && width > 0 && height > 0 &&
++           !EqualRect(&clip, &rect) && intersect_rect(&clip, &clip, &rect);
+ 
+-    TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
++    TRACE("hwnd=%p rect=%s clip=%s buffer=%dx%d crop=%d\n", surface->hwnd, wine_dbgstr_rect(&rect),
++          wine_dbgstr_rect(&clip), (int)buffer_size.cx, (int)buffer_size.cy, crop);
+ 
+-    if (client->wl_subsurface)
+-        wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
++    if (crop)
++    {
++        /* Map the clip rect to buffer coordinates, staying inside the buffer. */
++        int x = (INT64)(clip.left - rect.left) * buffer_size.cx / width;
++        int y = (INT64)(clip.top - rect.top) * buffer_size.cy / height;
++        int right = (INT64)(clip.right - rect.left) * buffer_size.cx / width;
++        int bottom = (INT64)(clip.bottom - rect.top) * buffer_size.cy / height;
++
++        x = min(max(x, 0), buffer_size.cx - 1);
++        y = min(max(y, 0), buffer_size.cy - 1);
++        right = min(max(right, x + 1), buffer_size.cx);
++        bottom = min(max(bottom, y + 1), buffer_size.cy);
+ 
+-    if (rect.left != rect.right && rect.top != rect.bottom)
+-        wp_viewport_set_destination(client->wp_viewport, rect.right - rect.left, rect.bottom - rect.top);
+-    else /* We can't have a 0x0 destination, use 1x1 instead. */
+-        wp_viewport_set_destination(client->wp_viewport, 1, 1);
++        if (client->wl_subsurface)
++            wl_subsurface_set_position(client->wl_subsurface, clip.left, clip.top);
++        wp_viewport_set_source(client->wp_viewport, wl_fixed_from_int(x), wl_fixed_from_int(y),
++                               wl_fixed_from_int(right - x), wl_fixed_from_int(bottom - y));
++        wp_viewport_set_destination(client->wp_viewport, clip.right - clip.left, clip.bottom - clip.top);
++    }
++    else
++    {
++        if (client->wl_subsurface)
++            wl_subsurface_set_position(client->wl_subsurface, rect.left, rect.top);
++        wp_viewport_set_source(client->wp_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
++                               wl_fixed_from_int(-1), wl_fixed_from_int(-1));
++        if (width > 0 && height > 0)
++            wp_viewport_set_destination(client->wp_viewport, width, height);
++        else /* We can't have a 0x0 destination, use 1x1 instead. */
++            wp_viewport_set_destination(client->wp_viewport, 1, 1);
++    }
+ 
+     client->rect = *client_rect;
+ }
+@@ -1488,7 +1520,7 @@ static void wayland_client_surface_update(struct client_surface *client)
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
+-    if (toplevel) visible = NtUserIsWindowVisible(hwnd);
++    if (toplevel) visible = NtUserIsWindowVisible(hwnd) && !is_client_surface_clipped_out(client);
+ 
+     if (toplevel && visible)
+         wayland_client_surface_attach(surface, toplevel, &client->monitor_rect);
+@@ -1672,7 +1704,8 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
+     }
+     else restack = !EqualRect(&client->rect, rect);
+ 
+-    wayland_surface_reconfigure_client(surface, client, rect);
++    wayland_surface_reconfigure_client(surface, client, rect, &client->client.monitor_clip,
++                                       client->client.buffer_size);
+     if (restack) wayland_surface_restack_clients(surface);
+     /* Commit to apply subsurface positioning. */
+     wl_surface_commit(surface->wl_surface);
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 29037f64613..b75b5920096 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -284,6 +284,12 @@ struct wayland_client_surface
+ 
+ extern struct wayland_client_surface *impl_from_client_surface(struct client_surface *client);
+ 
++/* whether the client area is entirely outside of the client areas of the window ancestors */
++static inline BOOL is_client_surface_clipped_out(const struct client_surface *client)
++{
++    return !IsRectEmpty(&client->monitor_rect) && IsRectEmpty(&client->monitor_clip);
++}
++
+ struct wayland_shm_buffer
+ {
+     struct wl_list link;
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 40bdf63d902..f736c7a1ad4 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -885,7 +885,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+ 
+     /* ownership is shared with the callers, the last caller to release
+      * its reference will also destroy it and clear our pointer. */
+-    if(toplevel) visible = NtUserIsWindowVisible(hwnd);
++    if(toplevel) visible = NtUserIsWindowVisible(hwnd) && !is_client_surface_clipped_out(&new_client->client);
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
+     if (new_client != data->client_surface)
