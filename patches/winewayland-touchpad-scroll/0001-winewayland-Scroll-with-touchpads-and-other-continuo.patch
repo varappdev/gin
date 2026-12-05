@@ -16,10 +16,10 @@ Frames which have steps for an axis still only use the steps.
  2 files changed, 79 insertions(+), 22 deletions(-)
 
 diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
-index 0c190a9a48a..77bd68833a1 100644
+index aae2f843731..37ab61d8c4a 100644
 --- a/dlls/winewayland.drv/wayland_pointer.c
 +++ b/dlls/winewayland.drv/wayland_pointer.c
-@@ -270,29 +270,10 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+@@ -301,29 +301,10 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
      NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
  }
  
@@ -52,7 +52,7 @@ index 0c190a9a48a..77bd68833a1 100644
  {
      INPUT input = {0};
      HWND hwnd;
-@@ -319,6 +300,76 @@ static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_point
+@@ -350,6 +331,76 @@ static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_point
      NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
  }
  
@@ -129,7 +129,7 @@ index 0c190a9a48a..77bd68833a1 100644
  static void pointer_handle_axis_discrete(void *data, struct wl_pointer *wl_pointer,
                                           uint32_t axis, int32_t discrete)
  {
-@@ -414,6 +465,7 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer)
+@@ -445,6 +496,7 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer)
      pointer->wl_pointer = wl_pointer;
      pointer->focused_hwnd = NULL;
      pointer->enter_serial = 0;
@@ -138,10 +138,10 @@ index 0c190a9a48a..77bd68833a1 100644
      wl_pointer_add_listener(pointer->wl_pointer, &pointer_listener, NULL);
  
 diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
-index 1cb525b213e..31bdc2a0814 100644
+index 1f59379688f..132cbb435d6 100644
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
-@@ -114,6 +114,11 @@ struct wayland_pointer
+@@ -116,6 +116,11 @@ struct wayland_pointer
      struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1;
      HWND focused_hwnd;
      HWND constraint_hwnd;
@@ -152,4 +152,4 @@ index 1cb525b213e..31bdc2a0814 100644
 +    double axis_remainder[2];
      BOOL relative_mode;
      BOOL pending_warp;
-     uint32_t enter_serial;
+     /* Locked because the application keeps warping the cursor back to the same
