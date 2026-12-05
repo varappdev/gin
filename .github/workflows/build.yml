@@ -68,7 +68,12 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libsdl2-dev libcups2-dev libkrb5-dev libpcap-dev libv4l-dev \
             libunwind-dev libsane-dev libsmbclient-dev libgphoto2-dev \
-            ocl-icd-opencl-dev
+            ocl-icd-opencl-dev linux-headers-generic-6.14
+
+      - name: Set up the ntsync header
+        # linux-libc-dev in Ubuntu 24.04 is 6.8, older than ntsync (Linux 6.14): take
+        # the header from the 6.14 HWE kernel headers instead.
+        run: sudo cp -v /usr/src/linux-headers-6.14.*/include/uapi/linux/ntsync.h /usr/include/linux/
 
       - name: Resolve version
         id: ver
@@ -116,6 +121,9 @@ jobs:
             i386_CXX="ccache i686-w64-mingw32-g++" \
             CFLAGS="-O2" CROSSCFLAGS="-O2" \
             "${disabled[@]}"
+          # Without ntsync Wine falls back to a wineserver round trip for every wait.
+          grep -q '^#define HAVE_LINUX_NTSYNC_H 1' include/config.h \
+            || { echo "::error::configure did not find linux/ntsync.h"; exit 1; }
 
       - name: Build
         run: make -C build -j"$(nproc)"
