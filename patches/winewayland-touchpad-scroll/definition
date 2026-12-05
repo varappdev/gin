@@ -1,0 +1,2 @@
+Title: Scroll with touchpads on the Wayland driver
+Fixes: Roblox Studio: scrolling with a touchpad does nothing

@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 5 Dec 2026 16:37:21 +0000
+Subject: [PATCH] winewayland: Scroll with touchpads and other continuous axis
+ sources.
+
+Touchpads only send wl_pointer.axis events, without the axis_value120 or
+axis_discrete steps of wheels, and these were ignored, so scrolling did
+nothing. Send the scrolling of each frame as fractions of wheel steps
+instead, 15 surface units being one step, as libinput reports wheels, and
+keep what is left below one unit for the next frames until axis_stop.
+Frames which have steps for an axis still only use the steps.
+---
+ dlls/winewayland.drv/wayland_pointer.c | 96 ++++++++++++++++++++------
+ dlls/winewayland.drv/waylanddrv.h      |  5 ++
+ 2 files changed, 79 insertions(+), 22 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 0c190a9a48a..77bd68833a1 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -270,29 +270,10 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
+ }
+ 
+-static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
+-                                uint32_t time, uint32_t axis, wl_fixed_t value)
+-{
+-}
+-
+-static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
+-{
+-    static const INPUT input = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
+-    NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &input, 0); /* flush win32u accumulated motion */
+-}
+-
+-static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer,
+-                                       uint32_t axis_source)
+-{
+-}
+-
+-static void pointer_handle_axis_stop(void *data, struct wl_pointer *wl_pointer,
+-                                     uint32_t time, uint32_t axis)
+-{
+-}
++/* Scrolling of one wheel step, in surface units, as libinput and compositors report it. */
++#define AXIS_UNITS_PER_WHEEL_STEP 15.0
+ 
+-static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_pointer,
+-                                         uint32_t axis, int32_t value120)
++static void send_wheel_input(uint32_t axis, int32_t value120)
+ {
+     INPUT input = {0};
+     HWND hwnd;
+@@ -319,6 +300,76 @@ static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_point
+     NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
+ }
+ 
++static void pointer_handle_axis(void *data, struct wl_pointer *wl_pointer,
++                                uint32_t time, uint32_t axis, wl_fixed_t value)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++
++    if (axis >= ARRAY_SIZE(pointer->axis_value)) return;
++    pointer->axis_value[axis] += wl_fixed_to_double(value);
++}
++
++/* Touchpads and other continuous sources only send axis events, without the
++ * discrete steps of wheels. Send their scrolling of the frame as fractions of
++ * wheel steps, keeping what is left below one unit for the next frames. */
++static void pointer_handle_axis_frame(struct wayland_pointer *pointer)
++{
++    for (uint32_t axis = 0; axis < ARRAY_SIZE(pointer->axis_value); axis++)
++    {
++        double value = pointer->axis_value[axis];
++        int32_t value120;
++
++        pointer->axis_value[axis] = 0;
++        if (pointer->axis_discrete[axis])
++        {
++            pointer->axis_discrete[axis] = FALSE;
++            continue;
++        }
++        if (!value || pointer->axis_source == WL_POINTER_AXIS_SOURCE_WHEEL ||
++            pointer->axis_source == WL_POINTER_AXIS_SOURCE_WHEEL_TILT)
++            continue;
++
++        pointer->axis_remainder[axis] += value * WHEEL_DELTA / AXIS_UNITS_PER_WHEEL_STEP;
++        value120 = pointer->axis_remainder[axis];
++        pointer->axis_remainder[axis] -= value120;
++        if (value120) send_wheel_input(axis, value120);
++    }
++
++    pointer->axis_source = ~0u;
++}
++
++static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer)
++{
++    static const INPUT input = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
++    NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &input, 0); /* flush win32u accumulated motion */
++    pointer_handle_axis_frame(&process_wayland.pointer);
++}
++
++static void pointer_handle_axis_source(void *data, struct wl_pointer *wl_pointer,
++                                       uint32_t axis_source)
++{
++    process_wayland.pointer.axis_source = axis_source;
++}
++
++static void pointer_handle_axis_stop(void *data, struct wl_pointer *wl_pointer,
++                                     uint32_t time, uint32_t axis)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++
++    /* the finger left the touchpad, don't carry what is left to the next scroll */
++    if (axis < ARRAY_SIZE(pointer->axis_remainder)) pointer->axis_remainder[axis] = 0;
++}
++
++static void pointer_handle_axis_value120(void *data, struct wl_pointer *wl_pointer,
++                                         uint32_t axis, int32_t value120)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++
++    /* wheels send both, use the steps and drop the axis events of the frame */
++    if (axis < ARRAY_SIZE(pointer->axis_discrete)) pointer->axis_discrete[axis] = TRUE;
++    send_wheel_input(axis, value120);
++}
++
+ static void pointer_handle_axis_discrete(void *data, struct wl_pointer *wl_pointer,
+                                          uint32_t axis, int32_t discrete)
+ {
+@@ -414,6 +465,7 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer)
+     pointer->wl_pointer = wl_pointer;
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
++    pointer->axis_source = ~0u;
+     pthread_mutex_unlock(&pointer->mutex);
+     wl_pointer_add_listener(pointer->wl_pointer, &pointer_listener, NULL);
+ 
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1cb525b213e..31bdc2a0814 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -114,6 +114,11 @@ struct wayland_pointer
+     struct wp_cursor_shape_device_v1 *wp_cursor_shape_device_v1;
+     HWND focused_hwnd;
+     HWND constraint_hwnd;
++    /* Scrolling of the current wl_pointer frame, per axis, see pointer_handle_frame. */
++    uint32_t axis_source;
++    BOOL axis_discrete[2];
++    double axis_value[2];
++    double axis_remainder[2];
+     BOOL relative_mode;
+     BOOL pending_warp;
+     uint32_t enter_serial;
