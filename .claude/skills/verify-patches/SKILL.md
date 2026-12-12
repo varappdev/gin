@@ -9,7 +9,7 @@ A **clean tree** is `wine/` reset to exactly `upstream-commit` with nothing else
 
 1. **Protect work in progress.** Run `git -C wine status --short` and `git -C wine log --oneline $(grep -v '^#' upstream-commit)..HEAD`. If anything is uncommitted, or a listed commit is missing from `patches/`, stop and ask the user before continuing.
 2. **Reset to a clean tree.** `git -C wine am --abort 2>/dev/null; git -C wine reset --hard && git -C wine clean -fdx && ./scripts/fetch-wine.sh`. Done when `git -C wine describe --tags` matches `upstream-commit`.
-3. **Apply.** `./scripts/apply.sh --all wine`, or name the patchsets under test (dependencies follow automatically). Done when the script prints `Done.`; on failure, report the patchset and patch that broke.
+3. **Apply.** `./scripts/apply.sh --no-commit --all wine`, or name the patchsets under test (dependencies follow automatically). Done when the script prints `Done.`; on failure, report the patchset and patch that broke. `--no-commit` applies like CI does, with `git apply` and no 3-way merge: the default `git am --3way` succeeds on patches whose context is stale, so a patch that only applies that way needs re-exporting. Then reset to a clean tree again and apply without `--no-commit`, so the build and tests run on commits.
 4. **Build**, when any patch touches code. Build out of tree so `wine/` stays clean:
    ```sh
    mkdir -p build && cd build && ../wine/configure --enable-archs=x86_64,i386 --with-wayland && make -j"$(nproc)"
