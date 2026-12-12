@@ -19,7 +19,7 @@ by tile, for the linear and Intel X tiled layouts.
  1 file changed, 237 insertions(+), 2 deletions(-)
 
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index 9402e0fb7ee..bb54ba7fbcb 100644
+index 9402e0fb..bb54ba7f 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -156,6 +156,12 @@ struct remote_image

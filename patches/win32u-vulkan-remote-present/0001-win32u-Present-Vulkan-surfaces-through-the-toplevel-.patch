@@ -32,7 +32,7 @@ swapchain directly now go through win32u.
  4 files changed, 1079 insertions(+), 85 deletions(-)
 
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index a71436c625e..9402e0fb7ee 100644
+index a71436c6..9402e0fb 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -140,8 +140,9 @@ static inline struct device_memory *device_memory_from_handle( VkDeviceMemory ha
@@ -1352,7 +1352,7 @@ index a71436c625e..9402e0fb7ee 100644
  
  static VkResult nulldrv_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance, VkSurfaceKHR *surface )
 diff --git a/dlls/winevulkan/make_vulkan b/dlls/winevulkan/make_vulkan
-index 7029827edbb..73c95e240c2 100755
+index 7029827e..73c95e24 100755
 --- a/dlls/winevulkan/make_vulkan
 +++ b/dlls/winevulkan/make_vulkan
 @@ -207,6 +207,7 @@ USER_DRIVER_FUNCS = {
@@ -1389,7 +1389,7 @@ index 7029827edbb..73c95e240c2 100755
  
  # functions for which the unix thunk is manually implemented
 diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
-index 7bb1cf1c73b..636d0458038 100644
+index 7bb1cf1c..636d0458 100644
 --- a/dlls/winevulkan/vulkan_thunks.c
 +++ b/dlls/winevulkan/vulkan_thunks.c
 @@ -50623,26 +50623,13 @@ static void convert_VkReleaseCapturedPipelineDataInfoKHR_win32_to_host(const VkR
@@ -1580,7 +1580,7 @@ index 7bb1cf1c73b..636d0458038 100644
  }
  
 diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
-index d2209a3ef54..1dab79a8570 100644
+index d2209a3e..1dab79a8 100644
 --- a/include/wine/vulkan_driver.h
 +++ b/include/wine/vulkan_driver.h
 @@ -89,7 +89,7 @@ struct VkDevice_T
