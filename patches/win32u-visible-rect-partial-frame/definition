@@ -1,0 +1,3 @@
+Title: Hide the window frame edges that an application's own client area leaves uncovered
+Fixes: Roblox Studio: a thin white border is drawn around the main window when it is maximized or tiled on the Wayland driver
+Depends: winewayland-server-side-decorations

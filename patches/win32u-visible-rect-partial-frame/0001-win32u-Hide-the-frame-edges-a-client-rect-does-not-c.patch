@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 12 Dec 2026 16:42:47 +0000
+Subject: [PATCH] win32u: Hide the frame edges a client rect does not cover.
+
+Applications that draw their own caption extend the client rect over it
+through WM_NCCALCSIZE, but often keep the resize frame on the other edges,
+as Windows draws no visible frame there and places it off screen when the
+window is maximized. Making the whole window rect visible in that case
+showed the frame along those edges. Only keep visible the frame parts that
+the client rect covers instead.
+---
+ dlls/win32u/window.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index b823cc23..1bf95312 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2201,10 +2201,12 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
+     if (visible_rect.top >= visible_rect.bottom) visible_rect.bottom = visible_rect.top + 1;
+     if (visible_rect.left >= visible_rect.right) visible_rect.right = visible_rect.left + 1;
+ 
+-    /* if client rect extends into non-visible area, use the full window rect */
+-    if (rects->client.top < visible_rect.top || rects->client.left < visible_rect.left ||
+-        rects->client.bottom > visible_rect.bottom || rects->client.right > visible_rect.right)
+-        visible_rect = rects->window;
++    /* if client rect extends into the non-visible area, keep the parts of the
++     * frame it covers, such as a caption drawn by the application, visible */
++    visible_rect.left   = min( visible_rect.left, rects->client.left );
++    visible_rect.top    = min( visible_rect.top, rects->client.top );
++    visible_rect.right  = max( visible_rect.right, rects->client.right );
++    visible_rect.bottom = max( visible_rect.bottom, rects->client.bottom );
+ 
+     TRACE( "hwnd %p, rects %s, style %#x, ex_style %#x -> visible_rect %s\n", hwnd,
+            debugstr_window_rects( rects ), style, ex_style, wine_dbgstr_rect( &visible_rect ) );
