@@ -1,2 +1,3 @@
-Title: Find the window an unowned popup opens from when it is aligned with that window's edge
+Title: Find the window an unowned popup opens from when it is aligned with that window's edge or opens over it
 Fixes: Roblox Studio: the File menu opens in the middle of the screen instead of under the menu bar
+Fixes: Roblox Studio: right-clicking around the middle of the viewport opens the context menu as its own window, which tiling compositors stretch with blank space to the right and below
