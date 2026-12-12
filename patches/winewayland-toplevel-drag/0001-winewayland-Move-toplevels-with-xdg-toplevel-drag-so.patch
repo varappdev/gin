@@ -1,0 +1,802 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 12 Dec 2026 17:55:54 +0000
+Subject: [PATCH] winewayland: Move toplevels with xdg-toplevel-drag so the
+ move loop follows the pointer.
+
+Wayland does not tell clients where their toplevels are, so a window moved
+by the compositor through xdg_toplevel.move never learns where it went.
+Applications that dock a window dragged over another one, like Roblox
+Studio with its panes, never see it get there, and the pane cannot be
+docked back.
+
+When the compositor supports xdg-toplevel-drag, move the toplevel with a
+drag and drop operation instead. The compositor still moves the window,
+but the drag reports where the pointer is whenever it is over one of our
+windows, which feeds the win32u move loop as the pointer would on Windows.
+The drag offers no data, so it always ends by cancelling its source, which
+releases the button to end the move loop.
+
+A window torn off another one, like a pane dragged out of a dock, is moved
+while the button pressed in the other window is held: start its drag from
+that window, so the compositor carries it from the pointer instead of
+placing it on its own. Tiling compositors may report tiled windows as
+maximized, which the move loop refuses to move, so the window floats when
+picked up. What the window is dragged over, like docking guides, stays
+below it here, so it is translucent during the drag.
+---
+ dlls/winewayland.drv/Makefile.in              |   1 +
+ dlls/winewayland.drv/wayland.c                |   6 +
+ dlls/winewayland.drv/wayland_data_device.c    | 276 ++++++++++++++++++
+ dlls/winewayland.drv/wayland_pointer.c        |  91 ++++--
+ dlls/winewayland.drv/waylanddrv.h             |  21 ++
+ dlls/winewayland.drv/window.c                 |  39 ++-
+ dlls/winewayland.drv/xdg-toplevel-drag-v1.xml | 141 +++++++++
+ 7 files changed, 547 insertions(+), 28 deletions(-)
+ create mode 100644 dlls/winewayland.drv/xdg-toplevel-drag-v1.xml
+
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index afe79027..233380eb 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -34,4 +34,5 @@ SOURCES = \
+ 	xdg-decoration-unstable-v1.xml \
+ 	xdg-output-unstable-v1.xml \
+ 	xdg-shell.xml \
++	xdg-toplevel-drag-v1.xml \
+ 	xdg-toplevel-icon-v1.xml
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 2e931d14..94c2047c 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -39,6 +39,7 @@ struct wayland process_wayland =
+     .pointer.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .text_input.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .data_device.mutex = PTHREAD_MUTEX_INITIALIZER,
++    .toplevel_drag.mutex = PTHREAD_MUTEX_INITIALIZER,
+     .output_list = {&process_wayland.output_list, &process_wayland.output_list},
+     .output_mutex = PTHREAD_MUTEX_INITIALIZER
+ };
+@@ -210,6 +211,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         process_wayland.zxdg_decoration_manager_v1 =
+             wl_registry_bind(registry, id, &zxdg_decoration_manager_v1_interface, 1);
+     }
++    else if (strcmp(interface, "xdg_toplevel_drag_manager_v1") == 0)
++    {
++        process_wayland.xdg_toplevel_drag_manager_v1 =
++            wl_registry_bind(registry, id, &xdg_toplevel_drag_manager_v1_interface, 1);
++    }
+     else if (strcmp(interface, "wp_alpha_modifier_v1") == 0)
+     {
+         process_wayland.wp_alpha_modifier_v1 =
+diff --git a/dlls/winewayland.drv/wayland_data_device.c b/dlls/winewayland.drv/wayland_data_device.c
+index 4683025c..071906dc 100644
+--- a/dlls/winewayland.drv/wayland_data_device.c
++++ b/dlls/winewayland.drv/wayland_data_device.c
+@@ -650,6 +650,278 @@ static const struct wl_data_source_listener data_source_listener =
+     data_source_action,
+ };
+ 
++/**********************************************************************
++ *          Toplevel drag handling
++ *
++ * Wayland does not tell clients where their toplevels are, so a window that
++ * the compositor moves (xdg_toplevel.move) never learns where it went, and
++ * applications that dock a window dragged over another one, as Roblox
++ * Studio does with its panes, never see it get there. Moving the toplevel
++ * with a drag and drop operation instead (xdg-toplevel-drag) keeps the
++ * compositor in charge of where it goes, while the drag reports where the
++ * pointer is whenever it is over one of our own windows: that feeds the
++ * win32u move loop, as the pointer would on Windows. The drag offers no
++ * data, so no target can accept it, and it always ends by cancelling the
++ * source, which ends the move loop.
++ */
++
++static void toplevel_drag_offer_destroy(struct wl_data_offer *wl_data_offer, BOOL wrapped)
++{
++    if (!wl_data_offer) return;
++    if (wrapped) wayland_data_offer_destroy(wl_data_offer_get_user_data(wl_data_offer));
++    else wl_data_offer_destroy(wl_data_offer);
++}
++
++static void toplevel_drag_end(void)
++{
++    struct wayland_toplevel_drag *drag = &process_wayland.toplevel_drag;
++    struct wayland_win_data *data;
++    INPUT input = {0};
++    HWND hwnd;
++
++    pthread_mutex_lock(&drag->mutex);
++    hwnd = drag->hwnd;
++    if (drag->xdg_toplevel_drag_v1) xdg_toplevel_drag_v1_destroy(drag->xdg_toplevel_drag_v1);
++    if (drag->wl_data_source) wl_data_source_destroy(drag->wl_data_source);
++    drag->xdg_toplevel_drag_v1 = NULL;
++    drag->wl_data_source = NULL;
++    drag->hwnd = NULL;
++    drag->focused_hwnd = NULL;
++    pthread_mutex_unlock(&drag->mutex);
++
++    TRACE("hwnd=%p\n", hwnd);
++
++    if (hwnd && (data = wayland_win_data_get(hwnd)))
++    {
++        COLORREF key;
++        BYTE alpha;
++        DWORD flags;
++
++        if (!NtUserGetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) flags = 0;
++        if (data->wayland_surface) wayland_surface_set_opacity(data->wayland_surface, alpha, flags);
++        wayland_win_data_release(data);
++    }
++
++    /* The compositor keeps the button release that dropped the drag: end the
++     * move loop with one. */
++    input.type = INPUT_MOUSE;
++    input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
++    if (hwnd) NtUserSendHardwareInput(hwnd, 0, &input, 0);
++}
++
++static void toplevel_drag_source_target(void *data, struct wl_data_source *source,
++                                        const char *mime_type)
++{
++}
++
++static void toplevel_drag_source_send(void *data, struct wl_data_source *source,
++                                      const char *mime_type, int32_t fd)
++{
++    close(fd);
++}
++
++static void toplevel_drag_source_cancelled(void *data, struct wl_data_source *source)
++{
++    toplevel_drag_end();
++}
++
++static void toplevel_drag_source_dnd_drop_performed(void *data, struct wl_data_source *source)
++{
++}
++
++static void toplevel_drag_source_dnd_finished(void *data, struct wl_data_source *source)
++{
++    toplevel_drag_end();
++}
++
++static void toplevel_drag_source_action(void *data, struct wl_data_source *source,
++                                        uint32_t dnd_action)
++{
++}
++
++static const struct wl_data_source_listener toplevel_drag_source_listener =
++{
++    toplevel_drag_source_target,
++    toplevel_drag_source_send,
++    toplevel_drag_source_cancelled,
++    toplevel_drag_source_dnd_drop_performed,
++    toplevel_drag_source_dnd_finished,
++    toplevel_drag_source_action,
++};
++
++/* Data device events, for the clipboard's device and the drag's own one.
++ * Offers from the clipboard's device are wrapped in a wayland_data_offer. */
++
++static void toplevel_drag_handle_enter(struct wl_surface *wl_surface, wl_fixed_t x, wl_fixed_t y,
++                                       struct wl_data_offer *wl_data_offer, BOOL wrapped)
++{
++    struct wayland_toplevel_drag *drag = &process_wayland.toplevel_drag;
++    HWND hwnd;
++
++    /* We only take part in our own toplevel drags. */
++    toplevel_drag_offer_destroy(wl_data_offer, wrapped);
++
++    pthread_mutex_lock(&drag->mutex);
++    hwnd = drag->wl_data_source && wl_surface ? wl_surface_get_user_data(wl_surface) : NULL;
++    drag->focused_hwnd = hwnd;
++    pthread_mutex_unlock(&drag->mutex);
++
++    TRACE("hwnd=%p\n", hwnd);
++
++    if (hwnd) wayland_pointer_send_drag_motion(hwnd, x, y);
++}
++
++static void toplevel_drag_handle_motion(wl_fixed_t x, wl_fixed_t y)
++{
++    struct wayland_toplevel_drag *drag = &process_wayland.toplevel_drag;
++    HWND hwnd;
++
++    pthread_mutex_lock(&drag->mutex);
++    hwnd = drag->focused_hwnd;
++    pthread_mutex_unlock(&drag->mutex);
++
++    if (hwnd) wayland_pointer_send_drag_motion(hwnd, x, y);
++}
++
++static void toplevel_drag_handle_leave(void)
++{
++    struct wayland_toplevel_drag *drag = &process_wayland.toplevel_drag;
++
++    pthread_mutex_lock(&drag->mutex);
++    drag->focused_hwnd = NULL;
++    pthread_mutex_unlock(&drag->mutex);
++}
++
++static void toplevel_drag_device_data_offer(void *data, struct wl_data_device *wl_data_device,
++                                            struct wl_data_offer *wl_data_offer)
++{
++}
++
++static void toplevel_drag_device_enter(void *data, struct wl_data_device *wl_data_device,
++                                       uint32_t serial, struct wl_surface *wl_surface,
++                                       wl_fixed_t x_w, wl_fixed_t y_w,
++                                       struct wl_data_offer *wl_data_offer)
++{
++    toplevel_drag_handle_enter(wl_surface, x_w, y_w, wl_data_offer, FALSE);
++}
++
++static void toplevel_drag_device_leave(void *data, struct wl_data_device *wl_data_device)
++{
++    toplevel_drag_handle_leave();
++}
++
++static void toplevel_drag_device_motion(void *data, struct wl_data_device *wl_data_device,
++                                        uint32_t time, wl_fixed_t x_w, wl_fixed_t y_w)
++{
++    toplevel_drag_handle_motion(x_w, y_w);
++}
++
++static void toplevel_drag_device_drop(void *data, struct wl_data_device *wl_data_device)
++{
++    toplevel_drag_handle_leave();
++}
++
++static void toplevel_drag_device_selection(void *data, struct wl_data_device *wl_data_device,
++                                           struct wl_data_offer *wl_data_offer)
++{
++    /* The clipboard uses data control. */
++    toplevel_drag_offer_destroy(wl_data_offer, FALSE);
++}
++
++static const struct wl_data_device_listener toplevel_drag_device_listener =
++{
++    toplevel_drag_device_data_offer,
++    toplevel_drag_device_enter,
++    toplevel_drag_device_leave,
++    toplevel_drag_device_motion,
++    toplevel_drag_device_drop,
++    toplevel_drag_device_selection,
++};
++
++/* Returns the data device to start drags with, which is the clipboard's own
++ * one if the clipboard uses it: the compositor sends drag events to only one
++ * device of a client. Called with the seat mutex held. */
++static struct wl_data_device *toplevel_drag_get_device(struct wl_seat *wl_seat)
++{
++    struct wayland_data_device *data_device = &process_wayland.data_device;
++    struct wayland_toplevel_drag *drag = &process_wayland.toplevel_drag;
++    struct wl_data_device *wl_data_device = NULL;
++
++    if (!process_wayland.zwlr_data_control_manager_v1)
++    {
++        pthread_mutex_lock(&data_device->mutex);
++        wl_data_device = data_device->wl_data_device;
++        pthread_mutex_unlock(&data_device->mutex);
++        if (wl_data_device) return wl_data_device;
++    }
++
++    if (drag->wl_data_device && drag->wl_seat != wl_seat)
++    {
++        wl_data_device_release(drag->wl_data_device);
++        drag->wl_data_device = NULL;
++    }
++    if (!drag->wl_data_device &&
++        (drag->wl_data_device = wl_data_device_manager_get_data_device(
++             process_wayland.wl_data_device_manager, wl_seat)))
++    {
++        drag->wl_seat = wl_seat;
++        wl_data_device_add_listener(drag->wl_data_device, &toplevel_drag_device_listener, NULL);
++    }
++    return drag->wl_data_device;
++}
++
++/***********************************************************************
++ *          wayland_toplevel_drag_start
++ *
++ * Starts moving a toplevel with a drag and drop operation, from the button
++ * press with the given serial, with the pointer at x,y on the surface. The
++ * press may have been on another surface, the origin, for a window torn off
++ * it. Called with the seat mutex held.
++ */
++BOOL wayland_toplevel_drag_start(HWND hwnd, struct wayland_surface *surface, struct wl_surface *origin,
++                                 struct wl_seat *wl_seat, uint32_t serial, int x, int y)
++{
++    struct wayland_toplevel_drag *drag = &process_wayland.toplevel_drag;
++    struct wl_data_device *wl_data_device;
++    BOOL ret = FALSE;
++
++    if (!process_wayland.xdg_toplevel_drag_manager_v1 || !process_wayland.wl_data_device_manager)
++        return FALSE;
++
++    pthread_mutex_lock(&drag->mutex);
++
++    if (drag->wl_data_source)
++    {
++        WARN("hwnd=%p: a toplevel drag is already in progress\n", hwnd);
++        goto done;
++    }
++    if (!(wl_data_device = toplevel_drag_get_device(wl_seat))) goto done;
++    if (!(drag->wl_data_source = wl_data_device_manager_create_data_source(
++              process_wayland.wl_data_device_manager)))
++        goto done;
++    wl_data_source_add_listener(drag->wl_data_source, &toplevel_drag_source_listener, NULL);
++
++    drag->xdg_toplevel_drag_v1 = xdg_toplevel_drag_manager_v1_get_xdg_toplevel_drag(
++        process_wayland.xdg_toplevel_drag_manager_v1, drag->wl_data_source);
++    xdg_toplevel_drag_v1_attach(drag->xdg_toplevel_drag_v1, surface->xdg_toplevel, x, y);
++    wl_data_device_start_drag(wl_data_device, drag->wl_data_source,
++                              origin ? origin : surface->wl_surface, NULL, serial);
++
++    drag->hwnd = hwnd;
++    drag->focused_hwnd = NULL;
++    ret = TRUE;
++
++    /* Windows draws what the window is dragged to, such as docking guides,
++     * above it, but here it stays on top: let them show through. */
++    wayland_surface_set_opacity(surface, 0x99, LWA_ALPHA);
++
++    TRACE("hwnd=%p offset=%d,%d\n", hwnd, x, y);
++
++done:
++    pthread_mutex_unlock(&drag->mutex);
++    return ret;
++}
++
+ /**********************************************************************
+  *          wl_data_device handling
+  */
+@@ -665,19 +937,23 @@ static void data_device_enter(void *data, struct wl_data_device *wl_data_device,
+                               wl_fixed_t x_w, wl_fixed_t y_w,
+                               struct wl_data_offer *wl_data_offer)
+ {
++    toplevel_drag_handle_enter(wl_surface, x_w, y_w, wl_data_offer, TRUE);
+ }
+ 
+ static void data_device_leave(void *data, struct wl_data_device *wl_data_device)
+ {
++    toplevel_drag_handle_leave();
+ }
+ 
+ static void data_device_motion(void *data, struct wl_data_device *wl_data_device,
+                                uint32_t time, wl_fixed_t x_w, wl_fixed_t y_w)
+ {
++    toplevel_drag_handle_motion(x_w, y_w);
+ }
+ 
+ static void data_device_drop(void *data, struct wl_data_device *wl_data_device)
+ {
++    toplevel_drag_handle_leave();
+ }
+ 
+ static void data_device_selection(void *data, struct wl_data_device *wl_data_device,
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index aae2f843..8b09fa91 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -122,61 +122,104 @@ static HWND wayland_pointer_get_focused_hwnd(void)
+     return hwnd;
+ }
+ 
+-static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
++/* Converts a position on the surface of a window to screen coordinates, rounded
++ * down and kept within the window; frac_x and frac_y get what rounding dropped. */
++static BOOL surface_to_screen(HWND hwnd, wl_fixed_t sx, wl_fixed_t sy, POINT *screen,
++                              double *frac_x, double *frac_y)
+ {
+-    struct wayland_pointer *pointer = &process_wayland.pointer;
+-    INPUT input = {0};
+     RECT *window_rect;
+-    HWND hwnd;
+-    POINT screen;
+     double x, y;
+     struct wayland_surface *surface;
+     struct wayland_win_data *data;
+ 
+-    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+-    if (!(data = wayland_win_data_get(hwnd))) return;
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+     if (!(surface = data->wayland_surface))
+     {
+         wayland_win_data_release(data);
+-        return;
++        return FALSE;
+     }
+ 
+     window_rect = &surface->window.rect;
+ 
+     /* Round down from the exact position, so that the fractional part is the
+-     * same in every direction, and remember it so a warp can preserve it. */
++     * same in every direction. */
+     x = wl_fixed_to_double(sx) * surface->window.scale;
+     y = wl_fixed_to_double(sy) * surface->window.scale;
+-    screen.x = floor(x);
+-    screen.y = floor(y);
+-
+-    pthread_mutex_lock(&pointer->mutex);
+-    pointer->motion_hwnd = hwnd;
+-    pointer->motion_frac_x = x - screen.x;
+-    pointer->motion_frac_y = y - screen.y;
+-    pthread_mutex_unlock(&pointer->mutex);
++    screen->x = floor(x);
++    screen->y = floor(y);
++    *frac_x = x - screen->x;
++    *frac_y = y - screen->y;
+ 
+-    screen.x += window_rect->left;
+-    screen.y += window_rect->top;
++    screen->x += window_rect->left;
++    screen->y += window_rect->top;
+     /* Sometimes, due to rounding, we may end up with pointer coordinates
+      * slightly outside the target window, so bring them within bounds. */
+-    if (screen.x >= window_rect->right) screen.x = window_rect->right - 1;
+-    else if (screen.x < window_rect->left) screen.x = window_rect->left;
+-    if (screen.y >= window_rect->bottom) screen.y = window_rect->bottom - 1;
+-    else if (screen.y < window_rect->top) screen.y = window_rect->top;
++    if (screen->x >= window_rect->right) screen->x = window_rect->right - 1;
++    else if (screen->x < window_rect->left) screen->x = window_rect->left;
++    if (screen->y >= window_rect->bottom) screen->y = window_rect->bottom - 1;
++    else if (screen->y < window_rect->top) screen->y = window_rect->top;
+ 
+     wayland_win_data_release(data);
++    return TRUE;
++}
++
++static void send_motion(HWND hwnd, POINT screen)
++{
++    INPUT input = {0};
+ 
+     input.type = INPUT_MOUSE;
+     input.mi.dx = screen.x;
+     input.mi.dy = screen.y;
+     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+ 
++    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++}
++
++static void pointer_handle_motion_internal(wl_fixed_t sx, wl_fixed_t sy)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    HWND hwnd;
++    POINT screen;
++    double frac_x, frac_y;
++
++    if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
++    if (!surface_to_screen(hwnd, sx, sy, &screen, &frac_x, &frac_y)) return;
++
++    /* Remember the fractional part so a warp can preserve it. */
++    pthread_mutex_lock(&pointer->mutex);
++    pointer->motion_hwnd = hwnd;
++    pointer->motion_frac_x = frac_x;
++    pointer->motion_frac_y = frac_y;
++    pthread_mutex_unlock(&pointer->mutex);
++
+     TRACE("hwnd=%p wayland_xy=%.2f,%.2f screen_xy=%d,%d\n",
+           hwnd, wl_fixed_to_double(sx), wl_fixed_to_double(sy),
+           screen.x, screen.y);
+ 
+-    NtUserSendHardwareInput(hwnd, SEND_HWMSG_RAWINPUT, &input, 0);
++    send_motion(hwnd, screen);
++}
++
++/***********************************************************************
++ *           wayland_pointer_send_drag_motion
++ *
++ * Moves the cursor to a position on the surface of a window that a drag and
++ * drop operation is over: while it lasts, the pointer itself has no focus.
++ */
++void wayland_pointer_send_drag_motion(HWND hwnd, wl_fixed_t sx, wl_fixed_t sy)
++{
++    static const INPUT flush_input = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
++    POINT screen;
++    double frac_x, frac_y;
++
++    if (!surface_to_screen(hwnd, sx, sy, &screen, &frac_x, &frac_y)) return;
++
++    TRACE("hwnd=%p wayland_xy=%.2f,%.2f screen_xy=%d,%d\n",
++          hwnd, wl_fixed_to_double(sx), wl_fixed_to_double(sy),
++          screen.x, screen.y);
++
++    send_motion(hwnd, screen);
++    /* Drag events have no frame event to flush the accumulated motion. */
++    NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &flush_input, 0);
+ }
+ 
+ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1f593796..4a1512c7 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -43,6 +43,7 @@
+ #include "fractional-scale-v1-client-protocol.h"
+ #include "color-management-v1-client-protocol.h"
+ #include "xdg-decoration-unstable-v1-client-protocol.h"
++#include "xdg-toplevel-drag-v1-client-protocol.h"
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -176,6 +177,21 @@ struct wayland_data_device
+     pthread_mutex_t mutex;
+ };
+ 
++/* A toplevel moved with a drag and drop operation (xdg-toplevel-drag), so
++ * that the drag reports where the pointer is over our own windows while the
++ * compositor moves the toplevel. */
++struct wayland_toplevel_drag
++{
++    /* Device used for drag and drop when the clipboard uses data control. */
++    struct wl_data_device *wl_data_device;
++    struct wl_seat *wl_seat;
++    struct wl_data_source *wl_data_source;
++    struct xdg_toplevel_drag_v1 *xdg_toplevel_drag_v1;
++    HWND hwnd;
++    HWND focused_hwnd;
++    pthread_mutex_t mutex;
++};
++
+ struct wayland
+ {
+     BOOL initialized;
+@@ -200,11 +216,13 @@ struct wayland
+     struct wp_alpha_modifier_v1 *wp_alpha_modifier_v1;
+     struct wp_color_manager_v1 *wp_color_manager_v1;
+     struct zxdg_decoration_manager_v1 *zxdg_decoration_manager_v1;
++    struct xdg_toplevel_drag_manager_v1 *xdg_toplevel_drag_manager_v1;
+     struct wayland_seat seat;
+     struct wayland_keyboard keyboard;
+     struct wayland_pointer pointer;
+     struct wayland_text_input text_input;
+     struct wayland_data_device data_device;
++    struct wayland_toplevel_drag toplevel_drag;
+ #ifdef WL_FIXES_ACK_GLOBAL_REMOVE
+     struct wl_fixes *wl_fixes;
+ #endif
+@@ -441,6 +459,7 @@ void activate_keyboard_hkl(HWND hwnd, BOOL ime);
+ void wayland_pointer_init(struct wl_pointer *wl_pointer);
+ void wayland_pointer_deinit(void);
+ void wayland_pointer_clear_constraint(void);
++void wayland_pointer_send_drag_motion(HWND hwnd, wl_fixed_t sx, wl_fixed_t sy);
+ 
+ /**********************************************************************
+  *          Wayland text input
+@@ -454,6 +473,8 @@ void wayland_text_input_deinit(void);
+  */
+ 
+ void wayland_data_device_init(void);
++BOOL wayland_toplevel_drag_start(HWND hwnd, struct wayland_surface *surface, struct wl_surface *origin,
++                                 struct wl_seat *wl_seat, uint32_t serial, int x, int y);
+ 
+ /**********************************************************************
+  *          Helpers
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index b73f0436..dc99b5a9 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -803,7 +803,11 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+     uint32_t button_serial;
+     struct wl_seat *wl_seat;
+     struct wayland_surface *surface;
+-    struct wayland_win_data *data;
++    struct wayland_win_data *data, *origin_data = NULL;
++    struct wl_surface *origin = NULL;
++    HWND origin_hwnd = NULL;
++    BOOL move_loop = FALSE, unmaximize = FALSE;
++    DWORD style;
+ 
+     TRACE("cmd=%lx hwnd=%p, %lx, %lx\n",
+           (long)command, hwnd, (long)wparam, lparam);
+@@ -811,6 +815,14 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+     pthread_mutex_lock(&process_wayland.pointer.mutex);
+     if (process_wayland.pointer.focused_hwnd == hwnd)
+         button_serial = process_wayland.pointer.button_serial;
++    /* A window torn off another one, like a pane dragged out of a dock, is
++     * moved while the button pressed in the other window is still held. */
++    else if (command == SC_MOVE && process_wayland.pointer.button_serial &&
++             process_wayland.pointer.focused_hwnd)
++    {
++        button_serial = process_wayland.pointer.button_serial;
++        origin_hwnd = process_wayland.pointer.focused_hwnd;
++    }
+     else
+         button_serial = 0;
+     pthread_mutex_unlock(&process_wayland.pointer.mutex);
+@@ -821,12 +833,27 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+         {
+             pthread_mutex_lock(&process_wayland.seat.mutex);
+             wl_seat = process_wayland.seat.wl_seat;
++            if (origin_hwnd && (origin_data = wayland_win_data_get(origin_hwnd)) &&
++                origin_data->wayland_surface)
++                origin = origin_data->wayland_surface->wl_surface;
+             if (wl_seat && (surface = data->wayland_surface) &&
+-                wayland_surface_is_toplevel(surface) && button_serial)
++                wayland_surface_is_toplevel(surface) && button_serial &&
++                (!origin_hwnd || origin))
+             {
+                 if (command == SC_MOVE)
+                 {
+-                    xdg_toplevel_move(surface->xdg_toplevel, wl_seat, button_serial);
++                    /* Let the win32u move loop follow the pointer, if the
++                     * compositor can tell us where it is during the move. */
++                    move_loop = wayland_toplevel_drag_start(hwnd, surface, origin, wl_seat, button_serial,
++                                                            (pos->x - surface->window.rect.left) / surface->window.scale,
++                                                            (pos->y - surface->window.rect.top) / surface->window.scale);
++                    if (!move_loop && !origin)
++                        xdg_toplevel_move(surface->xdg_toplevel, wl_seat, button_serial);
++                    /* Tiling compositors may report tiled windows as maximized,
++                     * which the move loop refuses to move; picking the window
++                     * up makes it float. */
++                    else if (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_TILED)
++                        unmaximize = TRUE;
+                 }
+                 else if (command == SC_SIZE)
+                 {
+@@ -835,11 +862,15 @@ LRESULT WAYLAND_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT
+                 }
+             }
+             pthread_mutex_unlock(&process_wayland.seat.mutex);
++            if (origin_data) wayland_win_data_release(origin_data);
+             wayland_win_data_release(data);
+-            ret = 0;
++            if (!move_loop) ret = 0;
+         }
+     }
+ 
++    if (unmaximize && ((style = NtUserGetWindowLongW(hwnd, GWL_STYLE)) & WS_MAXIMIZE))
++        NtUserSetWindowLong(hwnd, GWL_STYLE, style & ~WS_MAXIMIZE, FALSE);
++
+     wl_display_flush(process_wayland.wl_display);
+     return ret;
+ }
+diff --git a/dlls/winewayland.drv/xdg-toplevel-drag-v1.xml b/dlls/winewayland.drv/xdg-toplevel-drag-v1.xml
+new file mode 100644
+index 00000000..b4ef52da
+--- /dev/null
++++ b/dlls/winewayland.drv/xdg-toplevel-drag-v1.xml
+@@ -0,0 +1,141 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="xdg_toplevel_drag_v1">
++
++  <copyright>
++    Copyright 2023 David Redondo
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="xdg_toplevel_drag_manager_v1" version="1">
++    <description summary="Move a window during a drag">
++      This protocol enhances normal drag and drop with the ability to move a
++      window at the same time. This allows having detachable parts of a window
++      that when dragged out of it become a new window and can be dragged over
++      an existing window to be reattached.
++
++      A typical workflow would be when the user starts dragging on top of a
++      detachable part of a window, the client would create a wl_data_source and
++      a xdg_toplevel_drag_v1 object and start the drag as normal via
++      wl_data_device.start_drag. Once the client determines that the detachable
++      window contents should be detached from the originating window, it creates
++      a new xdg_toplevel with these contents and issues a
++      xdg_toplevel_drag_v1.attach request before mapping it. From now on the new
++      window is moved by the compositor during the drag as if the client called
++      xdg_toplevel.move.
++
++      Dragging an existing window is similar. The client creates a
++      xdg_toplevel_drag_v1 object and attaches the existing toplevel before
++      starting the drag.
++
++      Clients use the existing drag and drop mechanism to detect when a window
++      can be docked or undocked. If the client wants to snap a window into a
++      parent window it should delete or unmap the dragged top-level. If the
++      contents should be detached again it attaches a new toplevel as described
++      above. If a drag operation is cancelled without being dropped, clients
++      should revert to the previous state, deleting any newly created windows
++      as appropriate. When a drag operation ends as indicated by
++      wl_data_source.dnd_drop_performed the dragged toplevel window's final
++      position is determined as if a xdg_toplevel_move operation ended.
++
++      Warning! The protocol described in this file is currently in the testing
++      phase. Backward compatible changes may be added together with the
++      corresponding interface version bump. Backward incompatible changes can
++      only be done by creating a new major version of the extension.
++    </description>
++
++    <enum name="error">
++      <entry name="invalid_source" value="0"
++             summary="data_source already used for toplevel drag"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_toplevel_drag_manager_v1 object">
++        Destroy this xdg_toplevel_drag_manager_v1 object. Other objects,
++        including xdg_toplevel_drag_v1 objects created by this factory, are not
++        affected by this request.
++      </description>
++    </request>
++
++    <request name="get_xdg_toplevel_drag">
++      <description summary="get an xdg_toplevel_drag for a wl_data_source">
++        Create an xdg_toplevel_drag for a drag and drop operation that is going
++        to be started with data_source.
++
++        This request can only be made on sources used in drag-and-drop, so it
++        must be performed before wl_data_device.start_drag. Attempting to use
++        the source other than for drag-and-drop such as in
++        wl_data_device.set_selection will raise an invalid_source error.
++
++        Destroying data_source while a toplevel is attached to the
++        xdg_toplevel_drag is undefined.
++      </description>
++
++      <arg name="id" type="new_id" interface="xdg_toplevel_drag_v1"/>
++      <arg name="data_source" type="object" interface="wl_data_source"/>
++    </request>
++  </interface>
++
++  <interface name="xdg_toplevel_drag_v1" version="1">
++    <description summary="Object representing a toplevel move during a drag">
++    </description>
++
++    <enum name="error">
++      <entry name="toplevel_attached" value="0"
++             summary="valid toplevel already attached"/>
++      <entry name="ongoing_drag" value="1"
++             summary="drag has not ended" />
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy an xdg_toplevel_drag_v1 object">
++        Destroy this xdg_toplevel_drag_v1 object. This request must only be
++        called after the underlying wl_data_source drag has ended, as indicated
++        by the dnd_drop_performed or cancelled events. In any other case an
++        ongoing_drag error is raised.
++      </description>
++    </request>
++
++    <request name="attach">
++      <description summary="Move a toplevel with the drag operation">
++        Request that the window will be moved with the cursor during the drag
++        operation. The offset is a hint to the compositor how the toplevel
++        should be positioned relative to the cursor hotspot in surface local
++        coordinates and relative to the geometry of the toplevel being attached.
++        See xdg_surface.set_window_geometry. For example it might only
++        be used when an unmapped window is attached. The attached window
++        does not participate in the selection of the drag target.
++
++        If the toplevel is unmapped while it is attached, it is automatically
++        detached from the drag. In this case this request has to be called again
++        if the window should be attached after it is remapped.
++
++        This request can be called multiple times but issuing it while a
++        toplevel with an active role is attached raises a toplevel_attached
++        error.
++      </description>
++
++      <arg name="toplevel" type="object" interface="xdg_toplevel"/>
++      <arg name="x_offset" type="int" summary="dragged surface x offset"/>
++      <arg name="y_offset" type="int" summary="dragged surface y offset"/>
++    </request>
++
++  </interface>
++</protocol>

@@ -1,0 +1,5 @@
+Title: Move toplevels with xdg-toplevel-drag so the move loop follows the pointer on the Wayland driver
+Fixes: Roblox Studio: a pane dragged out into its own window cannot be docked back; dragging it over Studio shows no dock guides (needs a compositor with xdg-toplevel-drag-v1, such as KWin, or Hyprland with the hypr-toplevel-drag plugin)
+Fixes: Roblox Studio: a pane torn out of a dock opens where the compositor places new windows instead of following the pointer
+Depends: winewayland-server-side-decorations
+Depends: winewayland-mouselook
