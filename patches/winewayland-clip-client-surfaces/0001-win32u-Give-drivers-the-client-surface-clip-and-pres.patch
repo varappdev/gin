@@ -14,7 +14,7 @@ crop it, and the size of the buffers presented to it to do so safely.
  3 files changed, 62 insertions(+), 9 deletions(-)
 
 diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
-index bb54ba7fbcb..d76808f109b 100644
+index bb54ba7f..d76808f1 100644
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
 @@ -143,6 +143,7 @@ struct surface
@@ -51,10 +51,10 @@ index bb54ba7fbcb..d76808f109b 100644
  }
  
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index b176fe0e343..05dfc5e051b 100644
+index c8c62fc7..0ebada87 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
-@@ -330,25 +330,51 @@ void detach_client_surfaces( HWND hwnd )
+@@ -343,25 +343,51 @@ void detach_client_surfaces( HWND hwnd )
      pthread_mutex_unlock( &surfaces_lock );
  }
  
@@ -110,32 +110,32 @@ index b176fe0e343..05dfc5e051b 100644
      OffsetRect( &rect, rects.client.left - rects.visible.left,
                  rects.client.top - rects.visible.top );
  
-@@ -361,10 +387,12 @@ static void client_surface_update_locked( struct client_surface *surface )
-     HWND toplevel = surface->toplevel;
+@@ -375,10 +401,12 @@ static void client_surface_update_locked( struct client_surface *surface )
  
      surface->toplevel = NtUserGetAncestor( surface->hwnd, GA_ROOT );
+     surface->layered = is_window_surface_layered( surface->toplevel );
 -    surface->virtual_rect = get_client_surface_rects( surface->toplevel, surface->hwnd, &surface->monitor_rect );
 +    surface->virtual_rect = get_client_surface_rects( surface->toplevel, surface->hwnd, &surface->monitor_rect,
 +                                                      &surface->monitor_clip );
  
--    TRACE( "updating %s, toplevel %p, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ), surface->toplevel,
--           wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ) );
-+    TRACE( "updating %s, toplevel %p, virtual_rect %s, monitor_rect %s, monitor_clip %s\n", debugstr_client_surface( surface ),
-+           surface->toplevel, wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ),
-+           wine_dbgstr_rect( &surface->monitor_clip ) );
+-    TRACE( "updating %s, toplevel %p, layered %u, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ), surface->toplevel,
+-           surface->layered, wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ) );
++    TRACE( "updating %s, toplevel %p, layered %u, virtual_rect %s, monitor_rect %s, monitor_clip %s\n",
++           debugstr_client_surface( surface ), surface->toplevel, surface->layered, wine_dbgstr_rect( &surface->virtual_rect ),
++           wine_dbgstr_rect( &surface->monitor_rect ), wine_dbgstr_rect( &surface->monitor_clip ) );
      surface->funcs->update( surface );
  
      surface->updated = surface->updated || surface->toplevel != toplevel ||
-@@ -404,7 +432,7 @@ void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd
-     surface->format = format;
+@@ -419,7 +447,7 @@ void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd
      surface->raw = raw;
      surface->toplevel = toplevel;
+     surface->layered = is_window_surface_layered( toplevel );
 -    surface->virtual_rect = get_client_surface_rects( toplevel, hwnd, &surface->monitor_rect );
 +    surface->virtual_rect = get_client_surface_rects( toplevel, hwnd, &surface->monitor_rect, &surface->monitor_clip );
      list_init( &surface->entry );
  
      TRACE( "created %s, format %d, raw %u, toplevel %p, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ),
-@@ -448,6 +476,16 @@ void client_surface_update( struct client_surface *surface )
+@@ -463,6 +491,16 @@ void client_surface_update( struct client_surface *surface )
      pthread_mutex_unlock( &surfaces_lock );
  }
  
@@ -152,7 +152,7 @@ index b176fe0e343..05dfc5e051b 100644
  BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space )
  {
      BOOL ret;
-@@ -480,7 +518,7 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
+@@ -495,7 +533,7 @@ BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size
  
  SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd )
  {
@@ -162,10 +162,10 @@ index b176fe0e343..05dfc5e051b 100644
      return size;
  }
 diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
-index 03280b6dedb..ec09d71ac30 100644
+index 8fdccd3b..471de456 100644
 --- a/include/wine/gdi_driver.h
 +++ b/include/wine/gdi_driver.h
-@@ -283,12 +283,15 @@ struct client_surface
+@@ -284,12 +284,15 @@ struct client_surface
      RECT                               virtual_rect;   /* virtual size and position in the toplevel ancestor, relative to its visible rect */
      RECT                               monitor_rect;   /* raw physical size and position in the toplevel ancestor, relative to its visible rect */
      BOOL                               raw;            /* use the raw physical position and size for the host client surface */

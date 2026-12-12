@@ -14,7 +14,7 @@ covered the controls around it.
  3 files changed, 54 insertions(+), 15 deletions(-)
 
 diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
-index 2571167c432..af420b17359 100644
+index 2571167c..af420b17 100644
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
 @@ -979,26 +979,58 @@ static void wayland_surface_restack_clients(struct wayland_surface *surface)
@@ -108,7 +108,7 @@ index 2571167c432..af420b17359 100644
      /* Commit to apply subsurface positioning. */
      wl_surface_commit(surface->wl_surface);
 diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
-index 29037f64613..b75b5920096 100644
+index 29037f64..b75b5920 100644
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
 @@ -284,6 +284,12 @@ struct wayland_client_surface
@@ -125,7 +125,7 @@ index 29037f64613..b75b5920096 100644
  {
      struct wl_list link;
 diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
-index 40bdf63d902..f736c7a1ad4 100644
+index 40bdf63d..f736c7a1 100644
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
 @@ -885,7 +885,7 @@ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
