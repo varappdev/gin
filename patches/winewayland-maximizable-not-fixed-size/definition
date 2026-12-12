@@ -1,0 +1,2 @@
+Title: Don't give maximizable windows a fixed size on the Wayland driver
+Fixes: Roblox Studio: on tiling compositors, the main window opens floating instead of tiled

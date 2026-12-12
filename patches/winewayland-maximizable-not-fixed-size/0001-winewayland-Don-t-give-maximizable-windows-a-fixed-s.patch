@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 12 Dec 2026 16:38:16 +0000
+Subject: [PATCH] winewayland: Don't give maximizable windows a fixed size.
+
+Qt applications such as Roblox Studio show their main window as a popup
+with WS_MAXIMIZEBOX and add WS_THICKFRAME just after. The min and max
+size of the first commit made tiling compositors float the window for
+good.
+---
+ dlls/winewayland.drv/window.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 270fdfb4..6e597192 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -158,7 +158,12 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
+         window_state |= WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+     }
+ 
+-    conf->resizeable = data->resizeable;
++    /* A window that can be maximized does not have a fixed size, even without
++     * a sizing border. Compositors decide whether to tile a toplevel when it
++     * is first mapped and treat a fixed size as a dialog, so applications that
++     * show a window before adding WS_THICKFRAME would otherwise stay floating. */
++    conf->resizeable = data->resizeable ||
++                       (!data->is_fullscreen && (style & WS_MAXIMIZEBOX));
+     conf->state = window_state;
+     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
+     conf->managed = data->managed;
