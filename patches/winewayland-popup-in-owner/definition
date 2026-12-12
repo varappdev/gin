@@ -1,0 +1,3 @@
+Title: Keep popups such as menus inside the window they open from on the Wayland driver
+Fixes: Roblox Studio: a context menu opened from the middle of the viewport opens past the top of the window, under the compositor's border and bars
+Depends: winewayland-other-process-children

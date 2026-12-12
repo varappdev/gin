@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 12 Dec 2026 19:16:36 +0000
+Subject: [PATCH] winewayland: Keep popup subsurfaces in their toplevel when
+ they fit.
+
+Applications place popups such as menus to fit on their monitor, which
+from what Wine knows includes what the compositor shows around a window,
+such as its own borders and bars, and above which a subsurface is not
+seen. Qt moves a context menu that fits neither below nor above the
+cursor up to the top of the monitor, where the compositor's bar covers
+it.
+
+Slide a popup of a toplevel into the toplevel when it fits. Pointer
+events stay where they are in the popup, as they are mapped from its own
+surface.
+
+Leave a window alone once it is moved with a button held, such as a pane
+that Roblox Studio moves itself: the positions of pointer events on it are
+relative to where the application moved it, so if it is shown elsewhere
+each one moves it further away from the pointer.
+---
+ dlls/winewayland.drv/wayland_surface.c | 22 ++++++++++++++++++++++
+ dlls/winewayland.drv/waylanddrv.h      |  3 +++
+ dlls/winewayland.drv/window.c          | 13 ++++++++++++-
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 2571167c..7e38aa5d 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1045,6 +1045,15 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
+     return TRUE;
+ }
+ 
++/* The offset that moves the range [start, end) into [0, size) when it fits, or
++ * else as far into it as it goes starting from 0. */
++static int slide_into_range(int start, int end, int size)
++{
++    if (end - start > size || start < 0) return -start;
++    if (end > size) return size - end;
++    return 0;
++}
++
+ /**********************************************************************
+  *          wayland_surface_reconfigure_subsurface
+  *
+@@ -1066,6 +1075,19 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+         RECT rect = surface->window.rect;
+ 
+         OffsetRect(&rect, -owner_surface->window.rect.left, -owner_surface->window.rect.top);
++        /* Keep popups of toplevels, such as menus, in their toplevel when they
++         * fit: the compositor may show anything else around it, such as its own
++         * borders and bars, which applications place popups over as they do not
++         * know about them. Popups of popups, such as submenus, follow them.
++         * Windows that are dragged stay where they are moved to, as pointer
++         * positions on them are relative to it. */
++        if (owner_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && !surface->window.dragged)
++        {
++            OffsetRect(&rect, slide_into_range(rect.left, rect.right, owner_surface->window.rect.right -
++                                                                      owner_surface->window.rect.left), 0);
++            OffsetRect(&rect, 0, slide_into_range(rect.top, rect.bottom, owner_surface->window.rect.bottom -
++                                                                         owner_surface->window.rect.top));
++        }
+         rect = map_rect_to_surface(surface, rect);
+ 
+         TRACE("hwnd=%p rect=%s\n", surface->hwnd, wine_dbgstr_rect(&rect));
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 45c7eb87..237dbdce 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -286,6 +286,7 @@ struct wayland_window_config
+     BOOL managed;
+     BOOL minimized;
+     BOOL resizeable;
++    BOOL dragged;
+ };
+ 
+ struct wayland_client_surface
+@@ -438,6 +439,8 @@ struct wayland_win_data
+     BOOL is_fullscreen;
+     BOOL resizeable;
+     BOOL managed;
++    /* moved with a button held since it was shown */
++    BOOL dragged;
+     BOOL layered_attribs_set;
+     /* the compositor asked us to draw our own decorations */
+     BOOL client_side_decorations;
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index a59fb8df..d12d1952 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -167,6 +167,7 @@ static void wayland_win_data_get_config(struct wayland_win_data *data,
+     conf->state = window_state;
+     conf->visible = (style & WS_VISIBLE) == WS_VISIBLE;
+     conf->managed = data->managed;
++    conf->dragged = data->dragged;
+ }
+ 
+ static void reapply_cursor_clipping(void)
+@@ -479,7 +480,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     HWND owner = NtUserGetAncestor(hwnd, GA_ROOT), parent = 0;
+     struct wayland_surface *owner_surface, *parent_surface;
+     struct wayland_win_data *data, *owner_data, *parent_data;
+-    BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
++    BOOL managed, button_held, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+ 
+     TRACE("hwnd %p new_rects %s after %p flags %08x\n", hwnd, debugstr_window_rects(new_rects), insert_after, swp_flags);
+ 
+@@ -492,12 +493,22 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     else if (managed && (parent = NtUserGetWindowRelative(hwnd, GW_OWNER)))
+         parent = NtUserGetAncestor(parent, GA_ROOT);
+ 
++    pthread_mutex_lock(&process_wayland.pointer.mutex);
++    button_held = !!process_wayland.pointer.button_serial;
++    pthread_mutex_unlock(&process_wayland.pointer.mutex);
++
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     owner_data = owner && owner != hwnd ? wayland_win_data_get(owner) : NULL;
+     owner_surface = owner_data ? owner_data->wayland_surface : NULL;
+     parent_data = parent && parent != hwnd && parent != owner ? wayland_win_data_get(parent) : NULL;
+     parent_surface = parent_data ? parent_data->wayland_surface : NULL;
+ 
++    if (!(NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE)) data->dragged = FALSE;
++    else if (button_held && data->wayland_surface && data->wayland_surface->role &&
++             (data->rects.window.left != new_rects->window.left ||
++              data->rects.window.top != new_rects->window.top))
++        data->dragged = TRUE;
++
+     data->rects = *new_rects;
+     data->is_fullscreen = fullscreen;
+     data->resizeable = swp_flags & WINE_SWP_RESIZABLE;
