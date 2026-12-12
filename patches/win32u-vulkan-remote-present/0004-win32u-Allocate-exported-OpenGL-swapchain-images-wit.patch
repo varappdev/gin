@@ -2,18 +2,20 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: varappdev <virijnoveanu@gmail.com>
 Date: Sat, 5 Dec 2026 17:50:23 +0000
 Subject: [PATCH 4/4] win32u: Allocate exported OpenGL swapchain images with
- GBM when EGL exports them compressed.
+ GBM when other drivers cannot import them.
 
 NVIDIA's GL driver exports textures in compressed block linear modifiers that
-no other driver, its own Vulkan driver included, can import, so a Vulkan
-swapchain of another process could not use them. Allocate the images with GBM
-instead, in one of the uncompressed modifiers the EGL display renders to.
+no other driver, its own Vulkan driver included, can import, and radeonsi
+exports them without an explicit modifier, which RADV cannot import in another
+process either, so a Vulkan swapchain of another process could not use them.
+Allocate the images with GBM instead, in one of the uncompressed modifiers the
+EGL display renders to.
 ---
- dlls/win32u/opengl.c | 127 ++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 126 insertions(+), 1 deletion(-)
+ dlls/win32u/opengl.c | 143 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 142 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
-index 873bc47b49c..661e005eee1 100644
+index 873bc47b49c..dce7ea3209b 100644
 --- a/dlls/win32u/opengl.c
 +++ b/dlls/win32u/opengl.c
 @@ -26,6 +26,7 @@
@@ -24,17 +26,33 @@ index 873bc47b49c..661e005eee1 100644
  #include <unistd.h>
  
  #include "ntstatus.h"
-@@ -1688,6 +1689,119 @@ static void egldrv_pbuffer_destroy( struct opengl_drawable *drawable )
+@@ -1688,6 +1689,135 @@ static void egldrv_pbuffer_destroy( struct opengl_drawable *drawable )
      TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
  }
  
++#define DRM_FORMAT_MOD_VENDOR_AMD     0x02
 +#define DRM_FORMAT_MOD_VENDOR_NVIDIA  0x03
++#define DRM_FORMAT_MOD_INVALID        0x00ffffffffffffffull
 +
-+/* NVIDIA block linear modifiers with compression, which only NVIDIA's GL driver itself can import */
++/* NVIDIA block linear modifiers with compression, which only NVIDIA's GL driver itself can import, and AMD
++ * modifiers with DCC, which keep their compression metadata in extra planes */
 +static BOOL is_modifier_compressed( UINT64 modifier )
 +{
-+    if (modifier >> 56 != DRM_FORMAT_MOD_VENDOR_NVIDIA || !(modifier & 0x10)) return FALSE;
-+    return (modifier >> 23) & 7;
++    switch (modifier >> 56)
++    {
++    case DRM_FORMAT_MOD_VENDOR_AMD:
++        return (modifier >> 13) & 1;
++    case DRM_FORMAT_MOD_VENDOR_NVIDIA:
++        return (modifier & 0x10) && ((modifier >> 23) & 7);
++    }
++    return FALSE;
++}
++
++/* whether another driver, or another process of the same one, can import an image exported in this modifier:
++ * without an explicit modifier, as radeonsi exports them, the layout is only known to the exporting driver */
++static BOOL is_modifier_importable( UINT64 modifier )
++{
++    return modifier != DRM_FORMAT_MOD_INVALID && !is_modifier_compressed( modifier );
 +}
 +
 +/* the few GBM entry points used, from gbm.h, loaded with libgbm when needed */
@@ -100,7 +118,7 @@ index 873bc47b49c..661e005eee1 100644
 +}
 +
 +/* allocate a dma-buf for an image of the given format in one of the modifiers that the EGL display can render
-+ * to and that other drivers can import too, as EGL exports textures in modifiers only the GL driver can use */
++ * to and that other drivers can import too, as EGL may export textures in modifiers only the GL driver can use */
 +static int gbm_export_image( UINT format, SIZE size, struct fd_desc *desc )
 +{
 +    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -144,12 +162,12 @@ index 873bc47b49c..661e005eee1 100644
  static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *global )
  {
      const struct opengl_funcs *funcs = &display_funcs;
-@@ -1709,7 +1823,18 @@ static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *globa
+@@ -1709,7 +1839,18 @@ static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *globa
  
      if (!(image = funcs->p_eglCreateImage( egl->display, context->host_context, EGL_GL_TEXTURE_2D, (EGLClientBuffer)(uintptr_t)texture, NULL ))) goto failed;
      if (!funcs->p_eglExportDMABUFImageQueryMESA( egl->display, image, &desc.format, &planes, &desc.dma_buf.modifier ) || planes != 1) goto failed;
 -    if (!funcs->p_eglExportDMABUFImageMESA( egl->display, image, &fd, &desc.dma_buf.stride, &desc.dma_buf.offset )) goto failed;
-+    if (is_modifier_compressed( desc.dma_buf.modifier ) && egl->extensions[EGL_EXT_image_dma_buf_import_modifiers])
++    if (!is_modifier_importable( desc.dma_buf.modifier ) && egl->extensions[EGL_EXT_image_dma_buf_import_modifiers])
 +    {
 +        GLint width, height;
 +        SIZE size;

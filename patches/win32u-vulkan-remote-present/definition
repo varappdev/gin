@@ -3,3 +3,4 @@ Fixes: Roblox Studio: the Toolbox's Creator Store (WebView2) stays blank, freeze
 Fixes: Roblox Studio: the Toolbox's Creator Store (WebView2) stays blank on NVIDIA GPUs, whose Vulkan driver lacks VK_EXT_headless_surface
 Fixes: Roblox Studio: on hybrid Intel/NVIDIA laptops, the Toolbox's Creator Store (WebView2) shows scrambled stripes, as WebView2 renders on the NVIDIA GPU into images Studio allocates on the Intel one
 Fixes: Roblox Studio: with the dedicated NVIDIA GPU selected (PRIME render offload), the Toolbox's Creator Store (WebView2) never renders, as NVIDIA's GL exports Studio's images in compressed layouts its Vulkan driver cannot import
+Fixes: Roblox Studio: on AMD GPUs, the Toolbox's Creator Store (WebView2) never renders, as radeonsi exports Studio's images without an explicit modifier that RADV could import in WebView2's process
