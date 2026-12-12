@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sat, 12 Dec 2026 16:47:40 +0000
+Subject: [PATCH] wineboot: Don't show the prefix update window when
+ WINEBOOT_HIDE_DIALOG is set.
+
+Launchers that create or update a prefix on behalf of the user show
+their own progress, and the window opens over them on top of it.
+---
+ programs/wineboot/wineboot.c      | 11 ++++++++---
+ programs/wineboot/wineboot.man.in |  6 ++++++
+ 2 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 65b402eb..f07c03d6 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1569,8 +1569,13 @@ static INT_PTR CALLBACK wait_dlgproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
+ 
+ static HWND show_wait_window(void)
+ {
+-    HWND hwnd = CreateDialogParamW( GetModuleHandleW(0), MAKEINTRESOURCEW(IDD_WAITDLG), 0,
+-                                    wait_dlgproc, (LPARAM)prettyprint_configdir() );
++    const WCHAR *hide = _wgetenv( L"WINEBOOT_HIDE_DIALOG" );
++    HWND hwnd;
++
++    if (hide && *hide && wcscmp( hide, L"0" )) return 0;
++
++    hwnd = CreateDialogParamW( GetModuleHandleW(0), MAKEINTRESOURCEW(IDD_WAITDLG), 0,
++                               wait_dlgproc, (LPARAM)prettyprint_configdir() );
+     ShowWindow( hwnd, SW_SHOWNORMAL );
+     return hwnd;
+ }
+@@ -1744,7 +1749,7 @@ static void update_wineprefix( BOOL force )
+                     process = start_rundll32( inf_path, L"Wow64Install", machines[count].Machine );
+                 count++;
+             }
+-            DestroyWindow( hwnd );
++            if (hwnd) DestroyWindow( hwnd );
+         }
+         install_root_pnp_devices();
+         update_user_profile();
+diff --git a/programs/wineboot/wineboot.man.in b/programs/wineboot/wineboot.man.in
+index 870e611f..c14d4d0b 100644
+--- a/programs/wineboot/wineboot.man.in
++++ b/programs/wineboot/wineboot.man.in
+@@ -25,6 +25,12 @@ Restart only, don't do normal startup operations.
+ Shutdown only, don't reboot.
+ .IP \fB\-u\fR,\fB\ \-\-update
+ Update the WINEPREFIX.
++.SH ENVIRONMENT
++.TP
++.B WINEBOOT_HIDE_DIALOG
++Set to a value other than 0 to not show the window telling that the
++WINEPREFIX is being created or updated, for programs that set the
++WINEPREFIX up without user interaction.
+ .SH BUGS
+ Bugs can be reported on the
+ .UR https://bugs.winehq.org

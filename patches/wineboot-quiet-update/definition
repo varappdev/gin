@@ -1,0 +1,2 @@
+Title: Let launchers hide wineboot's prefix update window with WINEBOOT_HIDE_DIALOG
+Fixes: Roblox Studio: launchers such as Jenever cannot set up or update the prefix silently, as wineboot's "The Wine configuration is being updated" window always opens
