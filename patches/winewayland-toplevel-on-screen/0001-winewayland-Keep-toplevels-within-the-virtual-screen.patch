@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sun, 13 Dec 2026 20:11:38 +0000
+Subject: [PATCH] winewayland: Keep toplevels within the virtual screen.
+
+The compositor doesn't tell where it places a toplevel, and only
+configures its size, so the window keeps whichever position the
+application gave it. The two together may put a part of the window
+outside of the virtual screen, although the compositor shows all of it.
+wineserver keeps the cursor within the screen, so that part gets no
+input: the cursor stays at the edge.
+
+Roblox Studio restores the position it had, and a tiling compositor then
+makes it as tall as the screen.
+
+Move such a window so that it is within the screen, when its position or
+size changes and when the pointer enters it, unless a button is held.
+Maximized windows are moved too, as their position is not configured
+either.
+---
+ dlls/winewayland.drv/wayland_pointer.c |  2 +
+ dlls/winewayland.drv/waylanddrv.h      |  2 +
+ dlls/winewayland.drv/window.c          | 81 ++++++++++++++++++++++++++
+ 3 files changed, 85 insertions(+)
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 3257060a..ce6ca6e2 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -278,6 +278,8 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+      * the latest information we have. */
+     wayland_set_cursor(hwnd, NULL, FALSE);
+ 
++    wayland_window_check_on_screen(hwnd);
++
+     /* Handle the enter as a motion, to account for cases where the
+      * window first appears beneath the pointer and won't get a separate
+      * motion event. */
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 298be2e9..0e7eb605 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -76,6 +76,7 @@ enum wayland_window_message
+     WM_WAYLAND_REAPPLY_CLIP,
+     WM_WAYLAND_QUERY_CURSOR_SHAPE,
+     WM_WAYLAND_CURSOR_SHAPE,
++    WM_WAYLAND_MOVE_ON_SCREEN,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -460,6 +461,7 @@ struct wayland_win_data
+ 
+ struct wayland_win_data *wayland_win_data_get(HWND hwnd);
+ void wayland_win_data_release(struct wayland_win_data *data);
++void wayland_window_check_on_screen(HWND hwnd);
+ 
+ struct wayland_client_surface *get_client_surface(HWND hwnd);
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 1ce2b4b7..7178fc4c 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -395,6 +395,82 @@ static inline HWND get_active_window(void)
+     return NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) ? info.hwndActive : 0;
+ }
+ 
++/* Get the position that brings a toplevel within the virtual screen, return FALSE
++ * if it already is, or if it should be left where it is. */
++static BOOL get_on_screen_pos(HWND hwnd, POINT *pos)
++{
++    RECT rect, screen = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
++    DWORD style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
++    struct wayland_win_data *data;
++    POINT offset = {0};
++    BOOL held;
++
++    /* A maximized window isn't exempt: the compositor only configures its size,
++     * so it keeps the position that it had before. */
++    if (!(style & WS_VISIBLE) || (style & WS_MINIMIZE)) return FALSE;
++
++    pthread_mutex_lock(&process_wayland.pointer.mutex);
++    held = !!process_wayland.pointer.button_serial;
++    pthread_mutex_unlock(&process_wayland.pointer.mutex);
++    if (held) return FALSE;
++
++    if (!(data = wayland_win_data_get(hwnd))) return FALSE;
++    if (!data->managed || data->is_fullscreen || !data->wayland_surface ||
++        !wayland_surface_is_toplevel(data->wayland_surface) ||
++        data->wayland_surface->resizing || IsRectEmpty(&data->rects.visible))
++    {
++        wayland_win_data_release(data);
++        return FALSE;
++    }
++    rect = data->rects.visible;
++    pos->x = data->rects.window.left;
++    pos->y = data->rects.window.top;
++    wayland_win_data_release(data);
++
++    /* Prefer the top left corner if the window is larger than the screen. */
++    if (rect.right > screen.right) offset.x = screen.right - rect.right;
++    if (rect.left + offset.x < screen.left) offset.x = screen.left - rect.left;
++    if (rect.bottom > screen.bottom) offset.y = screen.bottom - rect.bottom;
++    if (rect.top + offset.y < screen.top) offset.y = screen.top - rect.top;
++
++    pos->x += offset.x;
++    pos->y += offset.y;
++    return offset.x || offset.y;
++}
++
++/***********************************************************************
++ *           wayland_window_check_on_screen
++ *
++ * The compositor doesn't tell where it places a toplevel, so the position that
++ * the window has may put parts of it outside of the screen although they are
++ * visible. The cursor can't get there, which leaves them without input, so move
++ * the window if that's the case.
++ */
++void wayland_window_check_on_screen(HWND hwnd)
++{
++    POINT pos;
++
++    if (get_on_screen_pos(hwnd, &pos)) NtUserPostMessage(hwnd, WM_WAYLAND_MOVE_ON_SCREEN, 0, 0);
++}
++
++static void wayland_move_on_screen(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    RECT rect;
++    POINT pos;
++
++    if (!get_on_screen_pos(hwnd, &pos)) return;
++    if (!(data = wayland_win_data_get(hwnd))) return;
++    rect = data->rects.window;
++    wayland_win_data_release(data);
++    OffsetRect(&rect, pos.x - rect.left, pos.y - rect.top);
++
++    TRACE("hwnd=%p moving to %s\n", hwnd, wine_dbgstr_rect(&rect));
++
++    NtUserSetRawWindowPos(hwnd, rect, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
++                          SWP_NOACTIVATE | SWP_NOSENDCHANGING, FALSE);
++}
++
+ /***********************************************************************
+  *		is_window_managed
+  *
+@@ -555,6 +631,8 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     if (parent_data) wayland_win_data_release(parent_data);
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
++
++    if (managed) wayland_window_check_on_screen(hwnd);
+ }
+ 
+ static void wayland_configure_window(HWND hwnd)
+@@ -735,6 +813,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_CURSOR_SHAPE:
+         wayland_pointer_set_other_process_cursor_shape(hwnd, (HCURSOR)wp, lp);
+         return 0;
++    case WM_WAYLAND_MOVE_ON_SCREEN:
++        wayland_move_on_screen(hwnd);
++        return 0;
+     default:
+         FIXME("got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wp, lp);
+         return 0;

@@ -1,0 +1,5 @@
+Title: Keep toplevel windows within the screen on the Wayland driver
+Fixes: Roblox Studio: the bottom of the window ignores the mouse, so that the Output pane cannot be dragged out (tiling compositors, such as Hyprland)
+Fixes: Roblox Studio: the cursor drawn while play testing stops partway down the window, apart from the real one
+Depends: winewayland-dialog-parent
+Depends: winewayland-other-process-children
