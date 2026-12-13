@@ -1,0 +1,5 @@
+Title: Make subsurfaces follow the windows that applications drag on the Wayland driver
+Fixes: Roblox Studio: a pane dragged out of the dock, such as the command bar, moves about once a second
+Fixes: Roblox Studio: a floating pane jumps around when dragged, and cannot be docked back
+Depends: winewayland-popup-in-owner
+Depends: winewayland-toplevel-drag

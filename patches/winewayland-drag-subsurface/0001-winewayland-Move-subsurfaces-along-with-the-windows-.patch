@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sun, 13 Dec 2026 20:00:20 +0000
+Subject: [PATCH] winewayland: Move subsurfaces along with the windows that are
+ dragged.
+
+The position of a subsurface is only applied when the window has new
+contents, so a window that an application moves itself without painting
+it, as Roblox Studio does with its floating panes, hardly moves on screen.
+
+Pointer events are relative to where the compositor shows the subsurface,
+but are converted to screen coordinates from where the window is. While a
+window is dragged these differ, and the window moves by the difference
+too, which adds up and takes it away from the pointer.
+
+Apply the position as soon as a dragged window moves, and convert pointer
+events on it from the position that the compositor has applied, which a
+wl_display.sync in the queue of the pointer events tells. The pointer may
+leave the subsurface until it catches up, so don't keep it within the
+window meanwhile.
+---
+ dlls/winewayland.drv/wayland_pointer.c | 19 +++++++-
+ dlls/winewayland.drv/wayland_surface.c | 63 ++++++++++++++++++++++++++
+ dlls/winewayland.drv/waylanddrv.h      |  4 ++
+ dlls/winewayland.drv/window.c          |  3 ++
+ 4 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index 42f20322..3257060a 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -123,14 +123,20 @@ static HWND wayland_pointer_get_focused_hwnd(void)
+ }
+ 
+ /* Converts a position on the surface of a window to screen coordinates, rounded
+- * down and kept within the window; frac_x and frac_y get what rounding dropped. */
++ * down and kept within the window unless it is dragged; frac_x and frac_y get what rounding dropped. */
+ static BOOL surface_to_screen(HWND hwnd, wl_fixed_t sx, wl_fixed_t sy, POINT *screen,
+                               double *frac_x, double *frac_y)
+ {
++    struct wayland_pointer *pointer = &process_wayland.pointer;
+     RECT *window_rect;
+     double x, y;
+     struct wayland_surface *surface;
+     struct wayland_win_data *data;
++    BOOL button_held;
++
++    pthread_mutex_lock(&pointer->mutex);
++    button_held = !!pointer->button_serial;
++    pthread_mutex_unlock(&pointer->mutex);
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return FALSE;
+     if (!(surface = data->wayland_surface))
+@@ -150,6 +156,17 @@ static BOOL surface_to_screen(HWND hwnd, wl_fixed_t sx, wl_fixed_t sy, POINT *sc
+     *frac_x = x - screen->x;
+     *frac_y = y - screen->y;
+ 
++    /* A window that the application drags moves ahead of its subsurface, and
++     * the pointer may leave the subsurface until it catches up. */
++    if (surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE && surface->window.dragged &&
++        surface->applied_pos_valid && button_held)
++    {
++        screen->x += surface->applied_pos.x;
++        screen->y += surface->applied_pos.y;
++        wayland_win_data_release(data);
++        return TRUE;
++    }
++
+     screen->x += window_rect->left;
+     screen->y += window_rect->top;
+     /* Sometimes, due to rounding, we may end up with pointer coordinates
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 4559c937..63907b1e 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -609,6 +609,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+ 
+     surface->role = WAYLAND_SURFACE_ROLE_SUBSURFACE;
+     surface->owner_hwnd = owner->hwnd;
++    surface->applied_pos_valid = FALSE;
+ 
+     /* Present contents independently of the owner surface. */
+     wl_subsurface_set_desync(surface->wl_subsurface);
+@@ -1087,6 +1088,67 @@ static int slide_into_range(int start, int end, int size)
+     return 0;
+ }
+ 
++struct applied_pos
++{
++    HWND hwnd;
++    struct wl_subsurface *wl_subsurface;
++    POINT pos;
++};
++
++static void applied_pos_callback_done(void *data, struct wl_callback *wl_callback, uint32_t serial)
++{
++    struct applied_pos *applied = data;
++    struct wayland_win_data *win_data;
++    struct wayland_surface *surface;
++
++    wl_callback_destroy(wl_callback);
++
++    if ((win_data = wayland_win_data_get(applied->hwnd)))
++    {
++        if ((surface = win_data->wayland_surface) && surface->role == WAYLAND_SURFACE_ROLE_SUBSURFACE &&
++            surface->wl_subsurface == applied->wl_subsurface)
++        {
++            surface->applied_pos = applied->pos;
++            surface->applied_pos_valid = TRUE;
++        }
++        wayland_win_data_release(win_data);
++    }
++
++    free(applied);
++}
++
++static const struct wl_callback_listener applied_pos_callback_listener =
++{
++    applied_pos_callback_done
++};
++
++/* Track when the compositor applies the committed position of a subsurface. The
++ * callback uses the queue of the pointer events, so that it is in order with them. */
++static void wayland_surface_track_applied_pos(struct wayland_surface *surface)
++{
++    struct wl_display *wl_display_wrapper;
++    struct wl_callback *wl_callback;
++    struct applied_pos *applied;
++
++    if (!(applied = malloc(sizeof(*applied)))) return;
++    applied->hwnd = surface->hwnd;
++    applied->wl_subsurface = surface->wl_subsurface;
++    applied->pos.x = surface->window.rect.left;
++    applied->pos.y = surface->window.rect.top;
++
++    if (!(wl_display_wrapper = wl_proxy_create_wrapper(process_wayland.wl_display)))
++    {
++        free(applied);
++        return;
++    }
++    wl_proxy_set_queue((struct wl_proxy *)wl_display_wrapper, process_wayland.wl_event_queue);
++    if ((wl_callback = wl_display_sync(wl_display_wrapper)))
++        wl_callback_add_listener(wl_callback, &applied_pos_callback_listener, applied);
++    else
++        free(applied);
++    wl_proxy_wrapper_destroy(wl_display_wrapper);
++}
++
+ /**********************************************************************
+  *          wayland_surface_reconfigure_subsurface
+  *
+@@ -1132,6 +1194,7 @@ static void wayland_surface_reconfigure_subsurface(struct wayland_surface *surfa
+         else
+             wl_subsurface_place_above(surface->wl_subsurface, owner_surface->wl_surface);
+         wl_surface_commit(owner_surface->wl_surface);
++        wayland_surface_track_applied_pos(surface);
+ 
+         memset(&surface->processing, 0, sizeof(surface->processing));
+     }
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 31029660..298be2e9 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -348,6 +348,10 @@ struct wayland_surface
+         {
+             struct wl_subsurface *wl_subsurface;
+             HWND owner_hwnd;
++            /* window position that the compositor last told us it applied, which
++             * the pointer events it sends are relative to */
++            POINT applied_pos;
++            BOOL applied_pos_valid;
+         };
+     };
+     struct wp_alpha_modifier_surface_v1 *wp_alpha_modifier_surface_v1;
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index ee29f38c..1ce2b4b7 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -319,6 +319,9 @@ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
+          * we use the config fields to mark them as updated. */
+         surface->processing.serial = 1;
+         surface->processing.processed = TRUE;
++        /* The position is otherwise applied with the next contents, but a window
++         * that is dragged has none if it only moves. */
++        if (surface->window.dragged && surface->wl_subsurface) wayland_surface_reconfigure(surface);
+         break;
+     }
+ 
