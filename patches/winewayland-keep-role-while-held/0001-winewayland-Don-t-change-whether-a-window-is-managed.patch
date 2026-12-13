@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Sun, 13 Dec 2026 19:51:54 +0000
+Subject: [PATCH] winewayland: Don't change whether a window is managed while
+ it is dragged.
+
+A popup is managed, and so a toplevel, while it is the active window, and
+otherwise a subsurface of its owner. A surface cannot change role, so
+switching replaces it, and when a button is held on it the compositor
+releases the button as the surface goes away.
+
+Roblox Studio moves its floating panes itself while the button is held.
+When pressing on one activates it, the first move made it a toplevel,
+which ended the drag, and which tiling compositors resized before it
+became a subsurface again.
+
+Keep a window managed or not as it is when it moves with a button held on
+it.
+---
+ dlls/winewayland.drv/window.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 846ae309..d21cf110 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -367,6 +367,23 @@ static BOOL has_owned_popups(HWND hwnd)
+     return ret;
+ }
+ 
++/* Whether a button pressed on the surface of a window is still held */
++static BOOL is_window_held(HWND hwnd)
++{
++    struct wayland_pointer *pointer = &process_wayland.pointer;
++    struct wayland_win_data *data;
++    BOOL ret;
++
++    pthread_mutex_lock(&pointer->mutex);
++    ret = pointer->focused_hwnd == hwnd && pointer->button_serial;
++    pthread_mutex_unlock(&pointer->mutex);
++
++    if (!ret || !(data = wayland_win_data_get(hwnd))) return FALSE;
++    ret = data->wayland_surface && data->wayland_surface->role;
++    wayland_win_data_release(data);
++    return ret;
++}
++
+ static inline HWND get_active_window(void)
+ {
+     GUITHREADINFO info;
+@@ -386,6 +403,10 @@ static BOOL is_window_managed(HWND hwnd, UINT swp_flags, BOOL fullscreen)
+     /* child windows are not managed */
+     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
++    /* Changing between managed and not replaces the surface of the window, and
++     * the compositor releases the buttons held on a surface that goes away:
++     * don't do it to a window that is being dragged, even if it is activated. */
++    if ((swp_flags & SWP_NOSIZE) && is_window_held(hwnd)) return is_managed(hwnd);
+     /* activated windows are managed */
+     if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
+     if (hwnd == get_active_window()) return TRUE;

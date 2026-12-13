@@ -1,0 +1,3 @@
+Title: Keep the Wayland surface of a window while it is dragged
+Fixes: Roblox Studio: dragging a floating pane, such as the command bar, back into the dock sometimes stops following the pointer partway
+Fixes: Roblox Studio: the command bar becomes as tall as a tiled window after it is torn off and docked back (tiling compositors, such as Hyprland)
