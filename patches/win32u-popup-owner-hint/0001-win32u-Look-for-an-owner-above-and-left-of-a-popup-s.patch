@@ -15,13 +15,13 @@ compositor places on its own.
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index b823cc23..7c26d5c1 100644
+index 1238cff287..5cf2bd3086 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
-@@ -2545,8 +2545,12 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
-         }
+@@ -2546,8 +2546,12 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
  
-         owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
+         if (hwnd != toplevel) owner_hint = toplevel;
+         else owner_hint = NtUserGetWindowRelative(hwnd, GW_OWNER);
 -        /* fallback to any window that is right below our top left corner */
 +        /* fallback to any window that is right below our top left corner, or right above or left
 +         * of it, for popups aligned with the edge of the window they open from, such as a menu

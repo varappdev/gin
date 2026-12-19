@@ -18,7 +18,7 @@ popup overlaps it.
  1 file changed, 19 insertions(+), 4 deletions(-)
 
 diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
-index 7c26d5c1..945eb91d 100644
+index 5cf2bd3086..ce1d4dcf04 100644
 --- a/dlls/win32u/window.c
 +++ b/dlls/win32u/window.c
 @@ -2358,6 +2358,14 @@ static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
@@ -46,7 +46,7 @@ index 7c26d5c1..945eb91d 100644
      struct ratio scale;
      UINT dpi = get_thread_dpi();
      BOOL ret, is_layered, is_child, need_icons = FALSE;
-@@ -2548,9 +2557,15 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+@@ -2549,9 +2558,15 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
          /* fallback to any window that is right below our top left corner, or right above or left
           * of it, for popups aligned with the edge of the window they open from, such as a menu
           * opened from the leftmost item of a menu bar */
