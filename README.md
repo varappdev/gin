@@ -43,8 +43,30 @@ Run `./scripts/apply.sh --help` for all options (`--list`, `--dry-run`, `--no-co
 `.github/workflows/build.yml` builds Wine with every enabled patchset (WoW64, Wayland
 driver, no X11) and packages it as a relocatable `gin-*.tar.xz`. It runs on pushes and PRs
 that touch `patches/`, `scripts/` or `upstream-commit`, and can also be started by hand. Each
-run uploads the tarball as an artifact; pushing a `v*` tag also attaches it to a GitHub
+run uploads the tarball as an artifact; pushing a `gin-*` tag also attaches it to a GitHub
 release. Extract it anywhere and run `<dir>/bin/wine`.
+
+## Releases
+
+Releases are tagged `gin-<wine version>-<YYYYMMDD>`, for example `gin-12.0-rc3-20261229`:
+
+- The Wine version is `upstream-commit` without its `wine-` prefix. CI rejects a tag that doesn't
+  match it.
+- The date is the day of the release. Further releases on the same day append `.1`, `.2` and so on.
+- Never move or reuse a published tag; make a new release instead.
+- Releases based on a Wine release candidate are normal GitHub releases, not pre-releases.
+- Order releases by date, not by comparing names: `sort -V` puts `12.0-*` before `12.0-rc3-*`.
+
+To make one, wait for CI to pass on `main`, try its artifact with Studio, update
+`.github/release-notes.md` if what it describes has changed, then:
+
+```sh
+git tag -a gin-12.0-rc3-20261229 -m gin-12.0-rc3-20261229
+git push origin gin-12.0-rc3-20261229
+```
+
+CI names the tarball after the tag and publishes the release with `.github/release-notes.md` as
+its introduction.
 
 ## Patchset definition file
 

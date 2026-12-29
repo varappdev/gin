@@ -2,12 +2,12 @@ name: Build
 
 # Builds Wine at upstream-commit with every enabled patchset applied, using the
 # Wayland driver and WoW64 (x86_64 + i386 PE), and packages it as a relocatable
-# tar.xz. Pushing a v* tag also attaches the tarball to a GitHub release.
+# tar.xz. Pushing a gin-* tag also attaches the tarball to a GitHub release.
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['gin-*']
     paths:
       - 'patches/**'
       - 'scripts/**'
@@ -43,6 +43,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Resolve version
+        id: ver
+        run: |
+          upstream="$(grep -v '^\s*#' upstream-commit | tr -d '[:space:]')"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            # See "Releases" in README.md for the tag format.
+            name="$GITHUB_REF_NAME"
+            prefix="gin-${upstream#wine-}-"
+            if [[ "$name" != "$prefix"* || ! "${name#"$prefix"}" =~ ^[0-9]{8}(\.[1-9][0-9]*)?$ ]]; then
+              echo "::error::tag $name does not match ${prefix}YYYYMMDD[.N] (upstream-commit is $upstream)"
+              exit 1
+            fi
+          else
+            name="gin-$upstream-$(git rev-parse --short HEAD)"
+          fi
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
       - name: Install build dependencies
         run: |
           # Ubuntu's archive mirrors sometimes stall on large files: give up on a
@@ -74,18 +92,6 @@ jobs:
         # linux-libc-dev in Ubuntu 24.04 is 6.8, older than ntsync (Linux 6.14): take
         # the header from the 6.14 HWE kernel headers instead.
         run: sudo cp -v /usr/src/linux-headers-6.14.*/include/uapi/linux/ntsync.h /usr/include/linux/
-
-      - name: Resolve version
-        id: ver
-        run: |
-          upstream="$(grep -v '^\s*#' upstream-commit | tr -d '[:space:]')"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            name="gin-$GITHUB_REF_NAME-$upstream"
-          else
-            name="gin-$upstream-$(git rev-parse --short HEAD)"
-          fi
-          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Fetch Wine
         run: ./scripts/fetch-wine.sh wine
@@ -170,6 +176,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -180,4 +188,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --latest \
+            --notes-file .github/release-notes.md --generate-notes
