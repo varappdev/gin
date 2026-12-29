@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Tue, 29 Dec 2026 15:50:05 +0000
+Subject: [PATCH] winewayland: Announce fixed window sizes before the initial
+ configure.
+
+Tiling compositors such as Hyprland suggest the size of a tile in the
+initial configure of a toplevel, unless it has a fixed size. The min and
+max size were only set later, along with the first contents, so a splash
+screen could be resized to the tile, depending on whether its thread
+handled the configure before the first contents were flushed.
+---
+ dlls/winewayland.drv/wayland_surface.c | 14 ++++++++++++++
+ dlls/winewayland.drv/window.c          |  4 ++--
+ 2 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 63907b1e94..7452a12521 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -545,6 +545,20 @@ void wayland_surface_make_toplevel(struct wayland_surface *surface)
+ 
+     wayland_surface_init_fractional_scale(surface, 1.0);
+ 
++    /* Tiling compositors suggest the size of a tile in the initial configure,
++     * unless they know by then that the toplevel has a fixed size. */
++    if (!surface->window.resizeable && !surface->window.state)
++    {
++        RECT rect = map_rect_to_surface(surface, surface->window.rect);
++        int width = rect.right - rect.left, height = rect.bottom - rect.top;
++
++        if (width > 0 && height > 0)
++        {
++            xdg_toplevel_set_min_size(surface->xdg_toplevel, width, height);
++            xdg_toplevel_set_max_size(surface->xdg_toplevel, width, height);
++        }
++    }
++
+     wl_surface_commit(surface->wl_surface);
+     wl_display_flush(process_wayland.wl_display);
+ 
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 7178fc4c21..db3a3d0d4e 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -218,6 +218,8 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+     wl_surface_set_input_region(surface->wl_surface, input_region);
+     if (input_region) wl_region_destroy(input_region);
+ 
++    wayland_win_data_get_config(data, &surface->window);
++
+     /* If the window is a visible toplevel make it a wayland
+      * xdg_toplevel. Otherwise keep it role-less to avoid polluting the
+      * compositor with empty xdg_toplevels. */
+@@ -235,8 +237,6 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+         break;
+     }
+ 
+-    wayland_win_data_get_config(data, &surface->window);
+-
+     /* Size/position changes affect the effective pointer constraint, so update
+      * it as needed. */
+     if (data->hwnd == NtUserGetForegroundWindow()) reapply_cursor_clipping();

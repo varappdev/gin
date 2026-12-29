@@ -1,0 +1,3 @@
+Title: Announce fixed window sizes before the initial configure on the Wayland driver
+Fixes: Roblox Studio: the splash screen sometimes opens as large as a tiled window or the whole screen, with its picture in the top left corner (tiling compositors, such as Hyprland)
+Depends: winewayland-maximizable-not-fixed-size
