@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: varappdev <virijnoveanu@gmail.com>
 Date: Tue, 1 Dec 2026 17:05:25 +0000
-Subject: [PATCH 2/2] winewayland: Lock the pointer when an application keeps
+Subject: [PATCH 2/3] winewayland: Lock the pointer when an application keeps
  recentering it.
 
 Applications such as Roblox Studio implement mouse look without
@@ -18,7 +18,7 @@ the buttons are released.
  3 files changed, 49 insertions(+), 3 deletions(-)
 
 diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
-index 4f4f686..aae2f84 100644
+index 4f4f686624..aae2f84373 100644
 --- a/dlls/winewayland.drv/wayland_pointer.c
 +++ b/dlls/winewayland.drv/wayland_pointer.c
 @@ -211,6 +211,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
@@ -102,10 +102,10 @@ index 4f4f686..aae2f84 100644
      {
          if (process_wayland.wp_pointer_warp_v1)
 diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
-index 7e1ba9b..1f59379 100644
+index 23d7fccc1c..1b2ce8da68 100644
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
-@@ -72,6 +72,7 @@ enum wayland_window_message
+@@ -71,6 +71,7 @@ enum wayland_window_message
      WM_WAYLAND_INIT_DISPLAY_DEVICES = WM_WINE_FIRST_DRIVER_MSG,
      WM_WAYLAND_CONFIGURE,
      WM_WAYLAND_SET_FOREGROUND,
@@ -113,7 +113,7 @@ index 7e1ba9b..1f59379 100644
  };
  
  enum wayland_surface_config_state
-@@ -117,6 +118,12 @@ struct wayland_pointer
+@@ -116,6 +117,12 @@ struct wayland_pointer
      HWND constraint_hwnd;
      BOOL relative_mode;
      BOOL pending_warp;
@@ -127,10 +127,10 @@ index 7e1ba9b..1f59379 100644
      uint32_t button_serial;
      struct wayland_cursor cursor;
 diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
-index e1e8e3c..b73f043 100644
+index 270fdfb40e..89592e21c0 100644
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
-@@ -676,6 +676,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+@@ -626,6 +626,9 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
      case WM_WAYLAND_SET_FOREGROUND:
          NtUserSetForegroundWindowInternal(hwnd);
          return 0;

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: varappdev <virijnoveanu@gmail.com>
+Date: Tue, 29 Dec 2026 15:33:38 +0000
+Subject: [PATCH 3/3] winewayland: Lock the pointer when it is clipped to a
+ single pixel.
+
+Newer versions of Roblox Studio implement mouse look by clipping the
+cursor to the pixel it is on and reading raw input. On Windows the
+cursor appears still, but a Wayland compositor may draw each move before
+it brings a confined pointer back into the region, so the cursor visibly
+vibrates. Lock the pointer instead, as it has nowhere to go; raw input
+keeps coming from relative motion.
+---
+ dlls/winewayland.drv/wayland_pointer.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index aae2f84373..ac0965caf6 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -1049,6 +1049,7 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     RECT confine_rect;
+     POINT cursor_pos, warp;
+     double warp_x = 0.0, warp_y = 0.0, scale = 1.0;
++    BOOL hold_still;
+ 
+     TRACE("clip=%s reset=%d\n", wine_dbgstr_rect(clip), reset);
+ 
+@@ -1138,12 +1139,18 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+         pthread_mutex_lock(&pointer->mutex);
+     }
+ 
++    /* Applications such as Roblox Studio hold the cursor still during mouse
++     * look by clipping it to a single pixel, and read raw input. The compositor
++     * may still draw a confined pointer outside of the region before moving it
++     * back, so the cursor would visibly vibrate: lock it instead. */
++    hold_still = clip && clip->right - clip->left <= 1 && clip->bottom - clip->top <= 1;
++
+    /* Since we are running in the context of the foreground thread we know
+     * that the wl_surface of the foreground HWND will not be invalidated,
+     * so we can access it without having the win data lock. */
+     wayland_pointer_update_constraint(wl_surface,
+                                       (clip && wl_surface) ? &confine_rect : NULL,
+-                                      FALSE);
++                                      hold_still);
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+     wl_display_flush(process_wayland.wl_display);
